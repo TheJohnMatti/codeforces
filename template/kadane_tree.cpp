@@ -1,12 +1,12 @@
 #include <bits/stdc++.h>
 using namespace std;
 
-struct Kadanetree {
+struct KadaneTree {
     using ll = long long;
     int n;
     vector<ll> pref, suf, best, sum;
 
-    Kadanetree(int _n) : n(_n) {
+    KadaneTree(int _n) : n(_n) {
         pref.assign(4*n, 0);
         suf.assign(4*n, 0);
         best.assign(4*n, 0);
