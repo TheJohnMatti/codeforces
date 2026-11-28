@@ -1,3 +1,4 @@
+#pragma once
 /* IDEMPOTENT OPERATIONS ONLY ! */
 template<typename T>
 struct SparseTable {

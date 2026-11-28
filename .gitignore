@@ -1,1 +1,7 @@
+# build cache: binaries, precompiled headers, bundled submissions
+.cache/
+# sample/stress tests (re-fetch with `cf listen`)
+tests/
 *.exe
+*.dSYM/
+.DS_Store
