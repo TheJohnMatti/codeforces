@@ -1,0 +1,1175 @@
+#!/usr/bin/env python3
+"""cf: competitive programming toolkit for this repo, tuned for macOS + Apple clang.
+
+  cf listen            receive problems + samples from Competitive Companion (Chrome)
+  cf new 2043          scaffold every problem of contest 2043 from the Codeforces API
+  cf new name          new solution file from templates/solution.cpp
+  cf t [prob]          compile (sanitizers + PCH, cached) and run all tests
+  cf t -f [prob]       same, but -O2 build with real timings
+  cf w [prob]          re-run tests every time you save
+  cf r [prob]          compile and run with your keyboard as stdin
+  cf a [prob]          add a test case
+  cf s [prob]          stress test against <prob>.brute.cpp using <prob>.gen.cpp
+  cf c [prob]          bundle lib/ includes, verify, copy to clipboard
+  cf sub [prob]        run tests, copy, open the Codeforces submit page
+  cf o [prob]          open the problem statement
+
+[prob] is optional (defaults to the most recently edited .cpp here) and can be a path,
+a file name, or any unique prefix: `cf t c` finds c_sums_on_segments.cpp.
+Stdlib-only Python 3.9+; no installs needed.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+INCLUDE = ROOT / "include"
+LIB = ROOT / "lib"
+TEMPLATES = ROOT / "templates"
+CACHE = ROOT / ".cache"
+SHIM = INCLUDE / "bits" / "stdc++.h"
+
+# ── configuration ─────────────────────────────────────────────────────────────
+CXX = os.environ.get("CF_CXX", "clang++")
+STD = os.environ.get("CF_STD", "c++20")
+WARNINGS = [
+    "-Wall", "-Wextra", "-Wshadow",
+    # noise in CP code:
+    "-Wno-sign-compare", "-Wno-unused-parameter", "-Wno-unused-const-variable",
+    "-Wno-unknown-pragmas", "-Wno-ignored-pragmas",
+]
+BASE_FLAGS = [f"-std={STD}", "-DLOCAL", f"-I{INCLUDE}", f"-I{LIB}", "-ferror-limit=10", *WARNINGS]
+PROFILES = {
+    # Catches out-of-bounds (even inside a vector's capacity), signed overflow, use-after-free,
+    # stack overflow, end() dereference... and reports file:line. -O0 compiles ~40% faster than
+    # -O1 and catches the same bugs; it only runs slower, and timing is what -f is for.
+    "debug": [
+        "-O0", "-g", "-fno-omit-frame-pointer",
+        "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+        "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_DEBUG",
+    ],
+    # What Codeforces runs (-O2). Use for timing.
+    "fast": ["-O2"],
+}
+# macOS gives the main thread 8 MB of stack, so a 1e6-deep DFS crashes locally but passes on
+# Codeforces (256 MB). fast links with the same 256 MB. Sanitizer frames are ~3x bigger, so debug
+# gets 512 MB (the arm64 maximum) to avoid false stack overflows.
+PROFILE_LDFLAGS = {"debug": ["-Wl,-stack_size,0x20000000"], "fast": ["-Wl,-stack_size,0x10000000"]}
+DEFAULT_TL_MS = 2000
+CC_PORT = 27121  # Competitive Companion posts to this port out of the box
+EDITOR = os.environ.get("CF_EDITOR", "code")  # "none" to never open files
+RUN_ENV = {
+    **os.environ,
+    # handle_abort: libc++ hardening failures (vector[] out of range...) get a stack trace too
+    "ASAN_OPTIONS": "detect_leaks=0:halt_on_error=1:print_summary=1:handle_abort=1",
+    "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1",
+    "MallocNanoZone": "0",  # silences the macOS "nano zone abandoned" warning under ASan
+}
+
+# ── output helpers ────────────────────────────────────────────────────────────
+COLOR = ("FORCE_COLOR" in os.environ) or (sys.stdout.isatty() and "NO_COLOR" not in os.environ)
+
+
+def _c(code: str):
+    return lambda s: f"\033[{code}m{s}\033[0m" if COLOR else str(s)
+
+
+bold, dim, red, green, yellow, cyan = _c("1"), _c("2"), _c("31"), _c("32"), _c("33"), _c("36")
+
+
+def die(msg: str, code: int = 1):
+    print(red("error: ") + msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def rel(p: Path) -> str:
+    for base in (Path.cwd(), ROOT):
+        try:
+            return str(p.resolve().relative_to(base.resolve()))
+        except ValueError:
+            pass
+    return str(p)
+
+
+def term_width() -> int:
+    return shutil.get_terminal_size((100, 24)).columns
+
+
+def trunc(s: str, w: int) -> str:
+    return s if len(s) <= w else s[: max(1, w - 1)] + "…"
+
+
+def sha(*parts) -> str:
+    h = hashlib.sha1()
+    for p in parts:
+        h.update(p if isinstance(p, bytes) else str(p).encode())
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+# ── problems, tests, metadata ─────────────────────────────────────────────────
+AUX = (".brute", ".gen")
+
+
+def is_solution(p: Path) -> bool:
+    return p.suffix == ".cpp" and not p.stem.endswith(AUX) and p.stem not in ("brute", "gen")
+
+
+def problem_stem(src: Path) -> str:
+    """x.brute.cpp and x.gen.cpp share x.cpp's tests."""
+    for a in AUX:
+        if src.stem.endswith(a):
+            return src.stem[: -len(a)]
+    return src.stem
+
+
+def resolve(arg: str | None) -> Path:
+    cwd = Path.cwd()
+    sols = sorted(p for p in cwd.glob("*.cpp") if is_solution(p))
+    if arg is None:
+        if not sols:
+            die(f"no .cpp files in {cwd}; pass a problem name or path")
+        return max(sols, key=lambda p: p.stat().st_mtime).resolve()
+    p = Path(arg).expanduser()
+    for q in ([p] if arg.endswith(".cpp") else [p.with_name(p.name + ".cpp"), p]):
+        if q.is_file():
+            return q.resolve()
+    a = arg.lower()
+    exact = [s for s in sols if s.stem.lower() == a]
+    if exact:
+        return exact[0].resolve()
+    under = [s for s in sols if s.stem.lower().startswith(a + "_")]
+    matches = under or [s for s in sols if s.stem.lower().startswith(a)]
+    if len(matches) == 1:
+        return matches[0].resolve()
+    if not matches:
+        die(f"no problem matching '{arg}' in {cwd}")
+    die(f"'{arg}' is ambiguous: " + ", ".join(m.name for m in matches))
+    raise AssertionError
+
+
+def tests_dir(src: Path) -> Path:
+    return src.parent / "tests" / problem_stem(src)
+
+
+def natural_key(p: Path):
+    return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", p.stem)]
+
+
+def list_tests(src: Path) -> list[tuple[Path, Path | None]]:
+    d = tests_dir(src)
+    if not d.is_dir():
+        return []
+    out = []
+    for inp in sorted(d.glob("*.in"), key=natural_key):
+        ans = next((inp.with_suffix(e) for e in (".ans", ".out") if inp.with_suffix(e).exists()), None)
+        out.append((inp, ans))
+    return out
+
+
+def load_meta(src: Path) -> dict:
+    try:
+        return json.loads((tests_dir(src) / "meta.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def time_limit_s(src: Path) -> float:
+    return (load_meta(src).get("timeLimit") or DEFAULT_TL_MS) / 1000
+
+
+URL_RE = re.compile(r"https?://codeforces\.com/(?:contest|gym|problemset/problem)/[\w/]+")
+
+
+def problem_url(src: Path) -> str | None:
+    head = "\n".join(src.read_text(errors="replace").splitlines()[:5])
+    m = URL_RE.search(head)
+    return m.group(0) if m else load_meta(src).get("url")
+
+
+def slug(s: str) -> str:
+    s = s.lower().replace("'", "").replace("’", "")
+    s = re.sub(r"\b(codeforces|rated for)\b", " ", s)
+    return re.sub(r"[^a-z0-9]+", "_", s).strip("_") or "problem"
+
+
+def write_template(tpl: Path, dest: Path, header: list[str] = ()) -> tuple[int, int]:
+    """Copy a template; `$0` marks the cursor. Returns (line, col) of the cursor."""
+    text = tpl.read_text()
+    if header:
+        text = "\n".join(header) + "\n" + text
+    i = text.find("$0")
+    line, col = 1, 1
+    if i >= 0:
+        line = text.count("\n", 0, i) + 1
+        col = i - text.rfind("\n", 0, i)
+        text = text.replace("$0", "", 1)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(text)
+    return line, col
+
+
+def cursor_line(src: Path) -> tuple[int, int]:
+    """Where to put the cursor in an existing file: inside solve() if empty, else top."""
+    lines = src.read_text(errors="replace").splitlines()
+    for i, l in enumerate(lines):
+        if re.match(r"\s*void solve\(\)\s*\{", l) and i + 1 < len(lines):
+            return i + 2, len(lines[i + 1]) + 1
+    return 1, 1
+
+
+def editor_exe() -> str | None:
+    if EDITOR in ("", "none"):
+        return None
+    if EDITOR == "code":
+        exe = shutil.which("code") or "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"
+        return exe if Path(exe).exists() else None
+    return shutil.which(EDITOR)
+
+
+def open_in_editor(path: Path, line: int = 1, col: int = 1):
+    exe = editor_exe()
+    if exe:
+        subprocess.Popen([exe, str(ROOT), "-g", f"{path}:{line}:{col}"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+# ── compiling ─────────────────────────────────────────────────────────────────
+INCLUDE_RE = re.compile(r'^\s*#\s*include\s*"([^"]+)"', re.M)
+BITS_RE = re.compile(rb"^\s*#\s*include\s*<bits/stdc\+\+\.h>", re.M)
+_pch_lock = threading.Lock()
+
+
+def find_header(name: str, base: Path, dirs=(LIB, INCLUDE)) -> Path | None:
+    for d in (base, *dirs):
+        q = d / name
+        if q.is_file():
+            return q.resolve()
+    return None
+
+
+def local_deps(src: Path) -> list[Path]:
+    seen: list[Path] = []
+    stack = [src]
+    while stack:
+        f = stack.pop()
+        for name in INCLUDE_RE.findall(f.read_text(errors="replace")):
+            h = find_header(name, f.parent)
+            if h and h not in seen and h != src:
+                seen.append(h)
+                stack.append(h)
+    return seen
+
+
+def toolchain_key() -> str:
+    return sha(shutil.which(CXX) or CXX, SHIM.read_bytes())
+
+
+def color_flags() -> list[str]:
+    return ["-fcolor-diagnostics"] if COLOR else ["-fno-color-diagnostics"]
+
+
+def ensure_pch(flags: list[str], tag: str) -> Path | None:
+    """Precompile <bits/stdc++.h> once per flag set: ~0.6 s compiles become ~0.1 s."""
+    key = sha(toolchain_key(), *flags)[:16]
+    out = CACHE / "pch" / f"{tag}-{key}.pch"
+    with _pch_lock:
+        if out.exists():
+            return out
+        out.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out.with_name(f"{out.name}.{os.getpid()}.tmp")
+        r = subprocess.run([CXX, *flags, "-x", "c++-header", str(SHIM), "-o", str(tmp)],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            tmp.unlink(missing_ok=True)
+            print(yellow("warning: couldn't precompile <bits/stdc++.h>; compiling without it"))
+            print(dim(r.stderr.strip()[:2000]))
+            return None
+        for old in out.parent.glob(f"{tag}-*.pch"):
+            old.unlink(missing_ok=True)
+        os.replace(tmp, out)
+        return out
+
+
+WARMUP_C = b"""#include <stdlib.h>
+#include <unistd.h>
+__attribute__((constructor(101))) static void cf_warmup(void) { if (getenv("CF_WARMUP")) _exit(0); }
+"""
+
+
+def warmup_obj() -> Path:
+    """Tiny object linked into every local binary: with CF_WARMUP=1 set it exits before main.
+    Never part of what you submit."""
+    out = CACHE / "obj" / f"warmup-{sha(toolchain_key(), WARMUP_C)[:12]}.o"
+    if not out.exists():
+        out.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out.with_name(f"{out.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        subprocess.run(["clang", "-c", "-O2", "-x", "c", "-", "-o", str(tmp)], input=WARMUP_C, check=True)
+        os.replace(tmp, out)
+    return out
+
+
+def warm_up(binary: Path):
+    """macOS checks every new executable the first time it runs (~150-250 ms). Pay that here,
+    exiting before main, so the first test's time is real."""
+    try:
+        subprocess.run([str(binary)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, env={**RUN_ENV, "CF_WARMUP": "1"}, timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def compile_src(src: Path, profile: str) -> tuple[Path | None, str]:
+    """Returns (binary or None, short note). Binaries are cached by content hash."""
+    flags = BASE_FLAGS + PROFILES[profile]
+    text = src.read_bytes()
+    deps = local_deps(src)
+    ldflags = PROFILE_LDFLAGS[profile]
+    key = sha(toolchain_key(), *flags, *ldflags, text, *[d.read_bytes() for d in deps])[:16]
+    tag = f"{src.stem}-{sha(src)[:6]}-{profile}"
+    out = CACHE / "bin" / f"{tag}-{key}"
+    if out.exists():
+        return out, "cached"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    pch = ensure_pch(flags, profile) if BITS_RE.search(text) else None
+
+    def build(use_pch):
+        cmd = [CXX, *flags, *color_flags(), *(["-include-pch", str(use_pch)] if use_pch else []),
+               str(src), str(warmup_obj()), "-o", str(out), *ldflags]
+        return subprocess.run(cmd, capture_output=True, text=True)
+
+    t0 = time.perf_counter()
+    r = build(pch)
+    if r.returncode != 0 and pch and re.search(r"precompiled|PCH|AST file|module file", r.stderr):
+        pch.unlink(missing_ok=True)  # stale after a toolchain update; rebuild and retry once
+        r = build(ensure_pch(flags, profile))
+    dt = time.perf_counter() - t0
+    if r.stderr.strip():
+        sys.stdout.write(r.stderr if r.stderr.endswith("\n") else r.stderr + "\n")
+    if r.returncode != 0:
+        return None, red("compile error")
+    for old in out.parent.glob(f"{tag}-*"):
+        if old.name != out.name and not old.name.startswith(out.name):
+            shutil.rmtree(old) if old.is_dir() else old.unlink(missing_ok=True)
+    warm_up(out)
+    return out, f"compiled {dt:.2f}s"
+
+
+# ── running ───────────────────────────────────────────────────────────────────
+class Run:
+    __slots__ = ("out", "err", "ms", "mem_mb", "rc", "sig", "timed_out")
+
+
+def execute(binary: Path, input_path: Path | None, hard_limit_s: float, data: bytes | None = None) -> Run:
+    """Run with a hard kill timer; measures wall time and peak memory (via wait4)."""
+    res = Run()
+    with tempfile.TemporaryFile() as fout, tempfile.TemporaryFile() as ferr:
+        if data is not None:
+            fin = tempfile.TemporaryFile()
+            fin.write(data)
+            fin.seek(0)
+        else:
+            fin = open(input_path, "rb") if input_path else open(os.devnull, "rb")
+        with fin:
+            t0 = time.perf_counter()
+            p = subprocess.Popen([str(binary)], stdin=fin, stdout=fout, stderr=ferr, env=RUN_ENV, close_fds=False)
+            fired = threading.Event()
+            lock = threading.Lock()
+            done = [False]
+
+            def kill():
+                with lock:
+                    if not done[0]:
+                        fired.set()
+                        os.kill(p.pid, signal.SIGKILL)
+
+            timer = threading.Timer(hard_limit_s, kill)
+            timer.start()
+            _, status, ru = os.wait4(p.pid, 0)
+            with lock:
+                done[0] = True
+            timer.cancel()
+            res.ms = (time.perf_counter() - t0) * 1000
+        p.returncode = -1  # already reaped by wait4
+        res.mem_mb = ru.ru_maxrss / (1 << 20 if sys.platform == "darwin" else 1 << 10)
+        res.timed_out = fired.is_set()
+        res.sig = os.WTERMSIG(status) if os.WIFSIGNALED(status) else 0
+        res.rc = os.WEXITSTATUS(status) if os.WIFEXITED(status) else -res.sig
+        fout.seek(0)
+        ferr.seek(0)
+        res.out = fout.read().decode("utf-8", "replace")
+        res.err = ferr.read().decode("utf-8", "replace")
+    return res
+
+
+def quick_run(binary: Path, data: bytes, limit_s: float) -> Run:
+    """Lean runner for stress tests: pipes only, no timer thread or temp files, no timing."""
+    res = Run()
+    res.ms, res.mem_mb, res.sig, res.timed_out = 0.0, 0.0, 0, False
+    try:
+        # close_fds=False lets Python use posix_spawn (much cheaper than fork on macOS); safe because
+        # Python's own pipes are non-inheritable (PEP 446).
+        r = subprocess.run([str(binary)], input=data, capture_output=True, timeout=limit_s, env=RUN_ENV,
+                           close_fds=False)
+        res.rc, res.out, res.err = r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
+        if r.returncode < 0:
+            res.sig = -r.returncode
+    except subprocess.TimeoutExpired as e:
+        res.rc, res.timed_out = -9, True
+        res.out = (e.stdout or b"").decode("utf-8", "replace")
+        res.err = (e.stderr or b"").decode("utf-8", "replace")
+    return res
+
+
+FLOAT_RE = re.compile(r"^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$")
+
+
+def tok_eq(a: str, b: str) -> bool:
+    if a == b:
+        return True
+    la, lb = a.lower(), b.lower()
+    if la == lb and la in ("yes", "no"):  # Codeforces accepts YES/yes/Yes
+        return True
+    if (("." in a or "." in b or "e" in la or "e" in lb)
+            and FLOAT_RE.match(a) and FLOAT_RE.match(b)):
+        x, y = float(a), float(b)
+        return abs(x - y) <= 1e-6 * max(1.0, abs(y))
+    return False
+
+
+def outputs_match(exp: str, got: str) -> bool:
+    ta, tb = exp.split(), got.split()
+    return len(ta) == len(tb) and all(map(tok_eq, ta, tb))
+
+
+def line_eq(a: str | None, b: str | None) -> bool:
+    return outputs_match(a or "", b or "")
+
+
+def show_block(title: str, text: str, limit: int = 15):
+    lines = text.rstrip("\n").splitlines() or ["(empty)"]
+    print(dim(f"      {title}:"))
+    w = term_width() - 8
+    for l in lines[:limit]:
+        print("        " + trunc(l, w))
+    if len(lines) > limit:
+        print(dim(f"        … {len(lines) - limit} more lines"))
+
+
+def show_diff(exp: str, got: str, left: str = "expected", right: str = "got", limit: int = 20):
+    el, gl = exp.rstrip().splitlines(), got.rstrip().splitlines()
+    n = max(len(el), len(gl), 1)
+    get = lambda ls, i: ls[i] if i < len(ls) else None
+    first = next((i for i in range(n) if not line_eq(get(el, i), get(gl, i))), 0)
+    start = max(0, first - 3)
+    end = min(n, start + limit)
+    w = max(12, min(48, (term_width() - 14) // 2))
+    print(dim(f"          {left:<{w}}   {right}"))
+    for i in range(start, end):
+        e, g = get(el, i), get(gl, i)
+        bad = not line_eq(e, g)
+        es = trunc(e if e is not None else "", w)
+        gs = trunc(g if g is not None else "(missing)", w)
+        print(f"    {red('✗') if bad else ' '} {dim(f'{i + 1:>3}')} {es:<{w}} {dim('│')} {red(gs) if bad else gs}")
+    if end < n:
+        print(dim(f"          … {n - end} more lines"))
+
+
+SAN_MARK = re.compile(r"runtime error:|ERROR: AddressSanitizer|Hardening assertion|libc\+\+ assertion|Assertion failed|"
+                      r"AddressSanitizer:DEADLYSIGNAL|terminating due to|terminate called")
+FRAME = re.compile(r"^\s*#(\d+) 0x[0-9a-f]+ in (.*)$")
+JUNK_LINE = re.compile(r"^(SUMMARY|AddressSanitizer can not|Hint:|=====|Register values|\s*ABORTING)|DEADLYSIGNAL|"
+                       r"^\s*x\[\d+\] =|\bfp = 0x|AddressSanitizer: ABRT on unknown address")
+NOISE_FRAME = re.compile(r"^(std::|__|_?abort|start|main\.cold|pthread|_sigtramp)|/Library/Developer|/usr/lib/|libsystem|libclang_rt|dyld")
+
+
+def summarize_stderr(err: str) -> list[str]:
+    """Sanitizer reports, trimmed to what matters: the error, then your frames (no std:: internals,
+    no addresses, recursion collapsed). Keeps a few dbg() lines from just before the crash."""
+    lines = [re.sub(r"^==\d+==", "", l) for l in err.rstrip().splitlines()]
+    for i, l in enumerate(lines):
+        if l.startswith("Shadow bytes around the buggy address"):
+            lines = lines[:i]
+            break
+    mark = next((i for i, l in enumerate(lines) if SAN_MARK.search(l)), None)
+    if mark is None:
+        return lines[-25:]
+    out = lines[max(0, mark - 8):mark]
+    frames: list[str] = []
+    last, reps = None, 0
+    for l in lines[mark:]:
+        m = FRAME.match(l)
+        if not m:
+            h = re.search(r"libc\+\+ Hardening assertion (.*) failed: (.*)", l)
+            if h:
+                out.append(f"{h.group(2)}  (libc++ check: {h.group(1)})")
+            elif l.strip() and not JUNK_LINE.search(l):
+                out.append(l)
+            continue
+        where = m.group(2)
+        if NOISE_FRAME.search(where):
+            continue
+        if where == last:
+            reps += 1
+            continue
+        if reps:
+            frames.append(f"    … same frame {reps} more times")
+        last, reps = where, 0
+        frames.append(f"    at {where}")
+    if reps:
+        frames.append(f"    … same frame {reps} more times")
+    out += frames[:10]
+    if "stack-overflow" in err:
+        out.append("hint: infinite recursion? (debug already has a 512 MB stack; try `cf t -f`)")
+    return out
+
+
+def describe_crash(r: Run) -> str:
+    if r.sig:
+        name = {11: "segfault: stack overflow or bad pointer", 6: "abort", 8: "SIGFPE: division by zero",
+                10: "bus error"}.get(r.sig) or signal.Signals(r.sig).name
+        return name
+    return f"exit code {r.rc}"
+
+
+# ── cf test ───────────────────────────────────────────────────────────────────
+def run_tests(src: Path, profile: str, verbose: bool = False, only: str | None = None) -> bool:
+    binary, note = compile_src(src, profile)
+    print(f"{bold(src.name)} {dim('·')} {cyan(profile)} {dim('·')} {dim(note)}")
+    if not binary:
+        return False
+    tests = list_tests(src)
+    if only:
+        tests = [t for t in tests if t[0].stem == only]
+    if not tests:
+        print(yellow("  no tests") + dim(f" (add one with `cf a {problem_stem(src)}`, or grab samples with `cf listen`)"))
+        return True
+    tl = time_limit_s(src)
+    ml = load_meta(src).get("memoryLimit")  # MB; only checked for -f (sanitizers inflate memory)
+    hard = tl * 2 if profile == "fast" else max(tl * 10, 10)
+    passed, worst_ms, worst_mb = 0, 0.0, 0.0
+    for inp, ans in tests:
+        r = execute(binary, inp, hard)
+        worst_ms, worst_mb = max(worst_ms, r.ms), max(worst_mb, r.mem_mb)
+        if r.timed_out:
+            verdict = "TLE"
+        elif r.rc != 0:
+            verdict = "RE"
+        elif profile == "fast" and r.ms > tl * 1000:
+            verdict = "TLE"
+        elif profile == "fast" and ml and r.mem_mb > ml:
+            verdict = "MLE"
+        elif ans is None:
+            verdict = "OK"
+        else:
+            verdict = "AC" if outputs_match(ans.read_text(errors="replace"), r.out) else "WA"
+        good = verdict in ("AC", "OK")
+        passed += good
+        vcol = {"AC": green, "OK": cyan, "WA": red, "RE": red, "TLE": yellow, "MLE": yellow}[verdict]
+        risky = profile == "fast" and r.ms > tl * 500
+        ms = f"{'>' if r.timed_out else ''}{r.ms:.0f}ms"
+        print(f"  {green('✓') if good else red('✗')} {inp.stem:<10} {vcol(f'{verdict:<3}')} "
+              f"{(yellow(f'{ms:>7}') if risky else dim(f'{ms:>7}'))} {dim(f'{r.mem_mb:6.1f}MB')}"
+              + (f"  {red(describe_crash(r))}" if verdict == "RE" else ""))
+        if not good:
+            show_block("input", inp.read_text(errors="replace"), 12)
+        if verdict == "WA":
+            show_diff(ans.read_text(errors="replace"), r.out)
+        elif verdict == "OK":
+            show_block("output (no expected answer saved)", r.out, 20)
+        elif verdict == "TLE" and r.out.strip():
+            show_block("output so far", r.out, 8)
+        if r.err.strip():
+            if verdict == "RE":
+                print(dim("      stderr:"))
+                for l in summarize_stderr(r.err.replace(f"{src.parent}/", "")):
+                    print("        " + (red(l) if SAN_MARK.search(l) else dim(l)))
+            else:
+                lines = r.err.rstrip().splitlines()
+                cap = len(lines) if verbose else 15
+                for l in lines[:cap]:
+                    print("      " + dim(l))
+                if len(lines) > cap:
+                    print(dim(f"      … {len(lines) - cap} more stderr lines (cf t -v)"))
+    total = len(tests)
+    ok = passed == total
+    summary = (green(f"  ✓ {total}/{total} passed") if ok else red(f"  ✗ {passed}/{total} passed"))
+    extra = f"max {worst_ms:.0f}ms, {worst_mb:.1f}MB, TL {tl:g}s"
+    if profile == "debug":
+        extra += ", sanitizer build: use -f for real timing"
+    print(f"{summary}  {dim(extra)}")
+    return ok
+
+
+def cmd_test(a):
+    src = resolve(a.problem)
+    sys.exit(0 if run_tests(src, "fast" if a.fast else "debug", a.verbose, a.k) else 1)
+
+
+def cmd_watch(a):
+    src = resolve(a.problem)
+    profile = "fast" if a.fast else "debug"
+
+    def snapshot():
+        files = [src, *local_deps(src)]
+        d = tests_dir(src)
+        if d.is_dir():
+            files += list(d.iterdir())
+        return {str(f): f.stat().st_mtime_ns for f in files if f.exists()}
+
+    last = None
+    try:
+        while True:
+            snap = snapshot()
+            if snap != last:
+                print("\033[2J\033[H", end="")
+                run_tests(src, profile, a.verbose)
+                print(dim(f"\nwatching {src.name}: save to re-run, Ctrl-C to stop"), flush=True)
+                last = snapshot()
+            time.sleep(0.15)
+    except KeyboardInterrupt:
+        print()
+
+
+def cmd_run(a):
+    src = resolve(a.problem)
+    profile = "fast" if a.fast else "debug"
+    binary, note = compile_src(src, profile)
+    print(dim(f"{src.name} · {profile} · {note}"), file=sys.stderr)
+    if not binary:
+        sys.exit(1)
+    if sys.stdin.isatty():
+        print(dim("type input, then Ctrl-D"), file=sys.stderr)
+    t0 = time.perf_counter()
+    rc = subprocess.call([str(binary)], env=RUN_ENV)
+    ms = (time.perf_counter() - t0) * 1000
+    status = green("exit 0") if rc == 0 else red(f"exit {rc}" if rc > 0 else signal.Signals(-rc).name)
+    print(dim("─" * 20) + f" {status} {dim(f'{ms:.0f}ms')}", file=sys.stderr)
+    sys.exit(rc if rc >= 0 else 1)
+
+
+def read_until_eof() -> str:
+    chunks = []
+    while True:
+        b = os.read(0, 65536)
+        if not b:
+            break
+        chunks.append(b)
+    return b"".join(chunks).decode("utf-8", "replace")
+
+
+def cmd_add(a):
+    src = resolve(a.problem)
+    d = tests_dir(src)
+    d.mkdir(parents=True, exist_ok=True)
+    n = 1
+    while (d / f"{n}.in").exists():
+        n += 1
+    if sys.stdin.isatty():
+        print(cyan("input") + dim(" (paste, then Ctrl-D on an empty line):"))
+        inp = read_until_eof()
+        print(cyan("expected output") + dim(" (Ctrl-D right away to skip):"))
+        ans = read_until_eof()
+    else:
+        inp, ans = sys.stdin.read(), ""
+    if not inp.strip():
+        die("empty input, nothing saved")
+    (d / f"{n}.in").write_text(inp if inp.endswith("\n") else inp + "\n")
+    if ans.strip():
+        (d / f"{n}.ans").write_text(ans if ans.endswith("\n") else ans + "\n")
+    print(green(f"saved test {n}") + dim(f" → {rel(d)}") + ("" if ans.strip() else dim(" (no expected output)")))
+
+
+# ── cf stress ─────────────────────────────────────────────────────────────────
+def cmd_stress(a):
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    src = resolve(a.problem)
+    stem = problem_stem(src)
+
+    def pick(explicit, *names):
+        if explicit:
+            return Path(explicit).resolve()
+        return next((src.parent / n for n in names if (src.parent / n).exists()), None)
+
+    brute = pick(a.brute, f"{stem}.brute.cpp", "brute.cpp")
+    gen = pick(a.gen, f"{stem}.gen.cpp", "gen.cpp")
+    created = []
+    if brute is None:
+        brute = src.parent / f"{stem}.brute.cpp"
+        created.append((brute, write_template(TEMPLATES / "brute.cpp", brute)))
+    if gen is None:
+        gen = src.parent / f"{stem}.gen.cpp"
+        created.append((gen, write_template(TEMPLATES / "gen.cpp", gen)))
+    if created:
+        for p, (line, col) in created:
+            print(green("created ") + rel(p))
+            open_in_editor(p, line, col)
+        print(dim(f"fill them in, then run `cf s {stem}` again"))
+        return
+
+    profile = "debug" if a.debug else "fast"
+    jobs = [(src, profile), (brute, "fast"), (gen, "fast")]
+    with ThreadPoolExecutor(3) as ex:
+        built = list(ex.map(lambda j: compile_src(*j), jobs))
+    for (path, prof), (b, note) in zip(jobs, built):
+        print(dim(f"{path.name} · {prof} · ") + dim(note))
+    if not all(b for b, _ in built):
+        sys.exit(1)
+    sol_bin, brute_bin, gen_bin = (b for b, _ in built)
+
+    tl = time_limit_s(src)
+    sol_limit = max(tl * (10 if a.debug else 2), 2)
+    start = a.seed if a.seed is not None else int(time.time() * 1000) % 1_000_000_000
+    n, workers = a.n, a.jobs or os.cpu_count() or 4
+    stop = threading.Event()
+    failures = []
+    lock = threading.Lock()
+
+    def one(seed: int):
+        if stop.is_set():
+            return
+        try:
+            g = subprocess.run([str(gen_bin), str(seed)], capture_output=True, timeout=10, env=RUN_ENV,
+                               close_fds=False)
+        except subprocess.TimeoutExpired:
+            fail = (seed, "generator timed out", b"", None, None)
+            with lock:
+                failures.append(fail)
+            stop.set()
+            return
+        if g.returncode != 0:
+            with lock:
+                failures.append((seed, "generator crashed", g.stdout, None, None))
+            stop.set()
+            return
+        s = quick_run(sol_bin, g.stdout, sol_limit)
+        b = quick_run(brute_bin, g.stdout, 60)
+        why = None
+        if b.timed_out or b.rc != 0:
+            why = "brute failed (" + ("timeout" if b.timed_out else describe_crash(b)) + ")"
+        elif s.timed_out:
+            why = "TLE"
+        elif s.rc != 0:
+            why = "RE · " + describe_crash(s)
+        elif not outputs_match(b.out, s.out):
+            why = "WA"
+        if why:
+            with lock:
+                failures.append((seed, why, g.stdout, s, b))
+            stop.set()
+
+    print(dim(f"stress: {n} tests, seeds {start}..{start + n - 1}, {workers} workers, sol={profile}"))
+    t0 = time.perf_counter()
+    finished = 0
+    ex = ThreadPoolExecutor(workers)
+    try:
+        futs = [ex.submit(one, start + i) for i in range(n)]
+        last_draw = 0.0
+        for f in as_completed(futs):
+            f.result()
+            finished += 1
+            now = time.perf_counter()
+            if (sys.stdout.isatty() and now - last_draw > 0.1) or finished == n:
+                last_draw = now
+                print(f"\r  {finished}/{n} {dim(f'{finished / max(now - t0, 1e-9):.0f}/s')}   ", end="", flush=True)
+            if stop.is_set():
+                break
+    except KeyboardInterrupt:
+        stop.set()
+        print(yellow("\n  interrupted"))
+    finally:
+        ex.shutdown(wait=True, cancel_futures=True)
+    print()
+    if not failures:
+        if not stop.is_set():
+            print(green(f"  ✓ {n} random tests passed") + dim(f" in {time.perf_counter() - t0:.1f}s"))
+        return
+    seed, why, inp, s, b = min(failures, key=lambda f: f[0])
+    print(red(f"  ✗ {why}") + dim(f"  (seed {seed})"))
+    show_block("input", inp.decode("utf-8", "replace"), 25)
+    if s is not None and b is not None and why == "WA":
+        show_diff(b.out, s.out, "brute", "yours")
+    elif s is not None and s.rc != 0:
+        for l in summarize_stderr(s.err):
+            print("        " + (red(l) if SAN_MARK.search(l) else dim(l)))
+    elif b is not None and b.rc != 0:
+        for l in summarize_stderr(b.err):
+            print("        " + dim(l))
+    if s is not None and b is not None and b.rc == 0 and not b.timed_out:
+        d = tests_dir(src)
+        d.mkdir(parents=True, exist_ok=True)
+        (d / f"stress-{seed}.in").write_bytes(inp)
+        (d / f"stress-{seed}.ans").write_text(b.out)
+        print(dim(f"  saved as test stress-{seed}; `cf t {stem}` now includes it"))
+    sys.exit(1)
+
+
+# ── bundling / submitting ─────────────────────────────────────────────────────
+def bundle(src: Path) -> tuple[str, list[str]]:
+    """Inline `#include "x"` files from lib/ (or next to the source) so the submission is one file."""
+    out: list[str] = []
+    inlined: list[str] = []
+    seen_files: set[Path] = set()
+    seen_sys: set[str] = set()
+    using_std = [False]
+
+    def emit(path: Path, top: bool):
+        for line in path.read_text(errors="replace").splitlines():
+            st = line.strip()
+            if not top and re.match(r"#\s*pragma\s+once\b", st):
+                continue
+            m = re.match(r'\s*#\s*include\s*"([^"]+)"', line)
+            if m:
+                h = find_header(m.group(1), path.parent, dirs=(LIB,))
+                if h is not None:
+                    if h not in seen_files:
+                        seen_files.add(h)
+                        name = rel(h) if h.is_relative_to(ROOT) else h.name
+                        inlined.append(h.name)
+                        out.append(f"// ---- {name} ----")
+                        emit(h, False)
+                        out.append(f"// ---- end {h.name} ----")
+                    continue
+            m = re.match(r"\s*#\s*include\s*<([^>]+)>", line)
+            if m:
+                if m.group(1) in seen_sys:
+                    continue
+                seen_sys.add(m.group(1))
+            if st == "using namespace std;":
+                if using_std[0]:
+                    continue
+                using_std[0] = True
+            out.append(line)
+
+    emit(src, True)
+    return "\n".join(out).rstrip() + "\n", inlined
+
+
+def check_compiles(path: Path) -> bool:
+    """Compile the bundle the way Codeforces sees it: no LOCAL, no lib/ or include/ paths."""
+    sysinc = CACHE / "sysinc"
+    shim_copy = sysinc / "bits" / "stdc++.h"
+    if not shim_copy.exists() or shim_copy.read_bytes() != SHIM.read_bytes():
+        shim_copy.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(SHIM, shim_copy)
+    flags = [f"-std={STD}", f"-I{sysinc}", "-w"]
+    pch = ensure_pch(flags, "check") if BITS_RE.search(path.read_bytes()) else None
+    r = subprocess.run([CXX, *flags, *color_flags(), "-fsyntax-only", *(["-include-pch", str(pch)] if pch else []), str(path)],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.stdout.write(r.stderr)
+    return r.returncode == 0
+
+
+def do_copy(src: Path, to_stdout: bool = False) -> bool:
+    text, inlined = bundle(src)
+    dest = CACHE / "submit" / src.name
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(text)
+    if not check_compiles(dest):
+        print(red("✗ the bundled file doesn't compile on its own") + dim(f" ({rel(dest)}); not copied"))
+        return False
+    if to_stdout:
+        sys.stdout.write(text)
+        return True
+    subprocess.run(["pbcopy"], input=text.encode(), check=True)
+    lib = f" + {', '.join(inlined)}" if inlined else ""
+    print(green("📋 copied ") + bold(src.name) + dim(f"{lib} · {len(text.splitlines())} lines · {len(text) / 1024:.1f} KB"))
+    return True
+
+
+def submit_url(url: str) -> str | None:
+    m = re.search(r"codeforces\.com/(contest|gym)/(\d+)/problem/(\w+)", url)
+    if m:
+        return f"https://codeforces.com/{m.group(1)}/{m.group(2)}/submit/{m.group(3)}"
+    m = re.search(r"codeforces\.com/problemset/problem/(\d+)/(\w+)", url)
+    if m:
+        return f"https://codeforces.com/contest/{m.group(1)}/submit/{m.group(2)}"
+    return None
+
+
+def cmd_copy(a):
+    sys.exit(0 if do_copy(resolve(a.problem), a.print) else 1)
+
+
+def cmd_submit(a):
+    src = resolve(a.problem)
+    if not a.yes and not run_tests(src, "debug"):
+        die("tests are failing; fix them or submit anyway with `cf sub -y`")
+    if not do_copy(src):
+        sys.exit(1)
+    url = problem_url(src)
+    sub = submit_url(url) if url else None
+    if sub:
+        subprocess.run(["open", sub])
+        print(dim(f"opened {sub}: paste with ⌘V"))
+    else:
+        print(dim("no problem URL known for this file; paste it into the submit page yourself"))
+
+
+def cmd_open(a):
+    src = resolve(a.problem)
+    url = problem_url(src)
+    if not url:
+        die("no problem URL in this file's header or tests/meta.json")
+    subprocess.run(["open", url])
+
+
+# ── getting problems ──────────────────────────────────────────────────────────
+def cf_api(method: str) -> dict:
+    import urllib.error
+    import urllib.request
+    req = urllib.request.Request(f"https://codeforces.com/api/{method}", headers={"User-Agent": "cf-local-cli"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        try:
+            return json.loads(e.read())
+        except ValueError:
+            die(f"Codeforces API: HTTP {e.code}")
+    except (urllib.error.URLError, TimeoutError) as e:
+        die(f"couldn't reach Codeforces: {e}")
+    raise AssertionError
+
+
+def save_meta(src: Path, meta: dict):
+    d = tests_dir(src)
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "meta.json").write_text(json.dumps(meta, indent=2) + "\n")
+
+
+def new_contest(cid: int, no_open: bool):
+    kind = "gym" if cid >= 100000 else "contest"
+    data = cf_api(f"contest.standings?contestId={cid}")
+    if data.get("status") != "OK":
+        die(f"{data.get('comment', 'API error')}\n  (before a contest starts, use `cf listen` once it does)")
+    name = data["result"]["contest"]["name"]
+    probs = data["result"]["problems"]
+    d = ROOT / "contests" / slug(name)
+    print(bold(name) + dim(f" → {rel(d)}"))
+    first = None
+    for p in probs:
+        idx, title = p["index"], p["name"]
+        url = f"https://codeforces.com/{kind}/{cid}/problem/{idx}"
+        src = d / f"{idx.lower()}_{slug(title)}.cpp"
+        if src.exists():
+            print(dim(f"  = {src.name} (exists)"))
+            continue
+        pos = write_template(TEMPLATES / "solution.cpp", src, [f"// {idx}. {title}", f"// {url}"])
+        if not (tests_dir(src) / "meta.json").exists():
+            save_meta(src, {"name": f"{idx}. {title}", "group": name, "url": url, "timeLimit": DEFAULT_TL_MS})
+        first = first or (src, pos)
+        print(green("  + ") + src.name)
+    print(dim("samples aren't in the API: run `cf listen` and click Competitive Companion's (+) on the contest page"))
+    if first and not no_open:
+        open_in_editor(first[0], *first[1])
+
+
+def cmd_new(a):
+    if re.fullmatch(r"\d+", a.target):
+        return new_contest(int(a.target), a.no_open)
+    name = a.target if a.target.endswith(".cpp") else a.target + ".cpp"
+    dest = Path.cwd() / name
+    if dest.exists():
+        die(f"{name} already exists")
+    pos = write_template(TEMPLATES / "solution.cpp", dest)
+    print(green("created ") + rel(dest))
+    if not a.no_open:
+        open_in_editor(dest, *pos)
+
+
+def place_problem(p: dict) -> Path:
+    """Map a Competitive Companion problem to a path that matches this repo's layout."""
+    url, name, group = p.get("url", ""), p.get("name", "problem"), p.get("group", "")
+    contest_name = group.split(" - ", 1)[1] if " - " in group else group
+    m = re.search(r"codeforces\.com/(?:contest|gym)/\d+/problem/(\w+)", url)
+    title = re.sub(r"^\w+\.\s*", "", name)  # "C. Sums on Segments" -> "Sums on Segments"
+    if m:
+        return ROOT / "contests" / slug(contest_name) / f"{m.group(1).lower()}_{slug(title)}.cpp"
+    if re.search(r"codeforces\.com/problemset/problem/", url):
+        return ROOT / "problems" / f"{slug(title)}.cpp"
+    return ROOT / "contests" / slug(group or "misc") / f"{slug(name)}.cpp"
+
+
+def save_problem(p: dict) -> tuple[Path, bool, tuple[int, int]]:
+    src = place_problem(p)
+    created = not src.exists()
+    url, name = p.get("url", ""), p.get("name", "problem")
+    pos = write_template(TEMPLATES / "solution.cpp", src, [f"// {name}", f"// {url}"]) if created else cursor_line(src)
+    d = tests_dir(src)
+    d.mkdir(parents=True, exist_ok=True)
+    for old in d.iterdir():  # replace samples, keep your own tests (stress-*, added ones stay numbered after)
+        if re.fullmatch(r"\d+\.(in|ans)", old.name) and int(old.name.split(".")[0]) <= len(p.get("tests", [])):
+            old.unlink()
+    for i, t in enumerate(p.get("tests", []), 1):
+        (d / f"{i}.in").write_text(t["input"])
+        (d / f"{i}.ans").write_text(t["output"])
+    save_meta(src, {k: p.get(k) for k in ("name", "group", "url", "timeLimit", "memoryLimit", "interactive")})
+    return src, created, pos
+
+
+def cmd_listen(a):
+    import http.server
+
+    sys.stdout.reconfigure(line_buffering=True)  # show each problem immediately, even when piped
+    opened_batches: set[str] = set()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            self.send_response(200)
+            self.end_headers()
+            try:
+                p = json.loads(body)
+                src, created, pos = save_problem(p)
+            except Exception as e:  # keep listening no matter what one request looks like
+                print(red(f"couldn't save problem: {e}"))
+                return
+            n = len(p.get("tests", []))
+            tl = p.get("timeLimit") or DEFAULT_TL_MS
+            print(f"{green('+') if created else yellow('~')} {bold(p.get('name', '?'))} "
+                  f"{dim(f'→ {rel(src)} · {n} samples · {tl / 1000:g}s')}"
+                  + (yellow("  interactive: test it by hand with `cf r`") if p.get("interactive") else ""))
+            batch = (p.get("batch") or {}).get("id", str(time.time()))
+            if not a.no_open and batch not in opened_batches:
+                opened_batches.add(batch)
+                open_in_editor(src, *pos)
+
+        def log_message(self, *args):
+            pass
+
+    try:
+        server = http.server.HTTPServer(("127.0.0.1", CC_PORT), Handler)
+    except OSError:
+        die(f"port {CC_PORT} is busy: another `cf listen` (or the cph VS Code extension) is already running")
+    print(bold("listening for Competitive Companion") + dim(f" on 127.0.0.1:{CC_PORT}: click its (+) on any problem or contest page. Ctrl-C to stop."))
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print()
+
+
+# ── setup / maintenance ───────────────────────────────────────────────────────
+def cmd_install(a):
+    dest = Path.home() / ".local" / "bin" / "cf"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    me = ROOT / "cf"
+    if dest.is_symlink() or dest.exists():
+        if dest.resolve() == me:
+            print(green("already installed: ") + str(dest))
+        else:
+            die(f"{dest} exists and isn't this script; remove it first")
+    else:
+        dest.symlink_to(me)
+        print(green("installed ") + f"{dest} → {me}")
+    if str(dest.parent) not in os.environ.get("PATH", "").split(":"):
+        print(yellow(f"note: {dest.parent} is not on your PATH"))
+
+
+def cmd_doctor(a):
+    def row(ok, label, detail=""):
+        print(f"  {green('✓') if ok else red('✗')} {label:<22} {dim(detail)}")
+
+    cxx = shutil.which(CXX)
+    ver = subprocess.run([CXX, "--version"], capture_output=True, text=True).stdout.splitlines()[0] if cxx else ""
+    row(bool(cxx), "compiler", f"{cxx} ({ver})")
+    row(sys.version_info >= (3, 9), "python", sys.version.split()[0])
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td) / "doctor.cpp"
+        t.write_text('#include <bits/stdc++.h>\n#include "debug.h"\nint main(){std::vector<int> v{1,2};'
+                     'dbg(v); std::cout << std::__lg(8) << "\\n";}\n')
+        for prof in PROFILES:
+            t0 = time.perf_counter()
+            b, note = compile_src(t, prof)
+            r = execute(b, None, 5) if b else None
+            row(bool(r and r.rc == 0 and r.out.strip() == "3"), f"{prof} build + run", f"{note}, {(time.perf_counter() - t0):.2f}s total")
+    pchs = sorted((CACHE / "pch").glob("*.pch")) if (CACHE / "pch").exists() else []
+    row(bool(pchs), "precompiled headers", ", ".join(p.name.split("-")[0] for p in pchs))
+    row(bool(editor_exe()), "editor", editor_exe() or f"'{EDITOR}' not found (set CF_EDITOR)")
+    on_path = shutil.which("cf")
+    row(bool(on_path) and Path(on_path).resolve() == ROOT / "cf", "cf on PATH", on_path or "run ./cf install")
+    import socket
+    s = socket.socket()
+    try:
+        s.bind(("127.0.0.1", CC_PORT))
+        row(True, "listener port", f"{CC_PORT} free")
+    except OSError:
+        row(True, "listener port", f"{CC_PORT} in use (fine if `cf listen` is running)")
+    finally:
+        s.close()
+
+
+def cmd_clean(a):
+    if CACHE.exists():
+        shutil.rmtree(CACHE)
+    print(green("removed ") + rel(CACHE))
+
+
+# ── CLI ───────────────────────────────────────────────────────────────────────
+def main():
+    ap = argparse.ArgumentParser(prog="cf", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", metavar="command")
+
+    def add(name, fn, aliases=(), help="", prob=True):
+        p = sub.add_parser(name, aliases=list(aliases), help=help)
+        if prob:
+            p.add_argument("problem", nargs="?", help="path, name, or unique prefix (default: last edited .cpp here)")
+        p.set_defaults(fn=fn)
+        return p
+
+    p = add("test", cmd_test, ["t"], "compile + run all tests")
+    p.add_argument("-f", "--fast", action="store_true", help="-O2 build, no sanitizers (real timings)")
+    p.add_argument("-v", "--verbose", action="store_true", help="show all stderr output")
+    p.add_argument("-k", metavar="TEST", help="run one test by name, e.g. -k 2")
+    p = add("watch", cmd_watch, ["w"], "re-run tests on every save")
+    p.add_argument("-f", "--fast", action="store_true")
+    p.add_argument("-v", "--verbose", action="store_true")
+    p = add("run", cmd_run, ["r"], "compile + run with stdin from the terminal")
+    p.add_argument("-f", "--fast", action="store_true")
+    add("add", cmd_add, ["a"], "add a test case (paste input / expected output)")
+    p = add("stress", cmd_stress, ["s"], "random tests vs <prob>.brute.cpp, inputs from <prob>.gen.cpp")
+    p.add_argument("-n", type=int, default=1000, help="number of tests (default 1000)")
+    p.add_argument("-j", "--jobs", type=int, help="parallel workers (default: all cores)")
+    p.add_argument("--seed", type=int, help="first seed (default: random)")
+    p.add_argument("--brute", help="brute-force source (default <prob>.brute.cpp or brute.cpp)")
+    p.add_argument("--gen", help="generator source (default <prob>.gen.cpp or gen.cpp)")
+    p.add_argument("-d", "--debug", action="store_true", help="build your solution with sanitizers")
+    p = add("copy", cmd_copy, ["c"], "bundle lib/ includes, check it compiles, copy to clipboard")
+    p.add_argument("-p", "--print", action="store_true", help="print the bundle instead of copying it")
+    p = add("submit", cmd_submit, ["sub"], "test, copy, and open the submit page")
+    p.add_argument("-y", "--yes", action="store_true", help="skip the tests")
+    add("open", cmd_open, ["o"], "open the problem statement in the browser")
+    p = add("new", cmd_new, ["n"], "new file from template, or a whole contest by id", prob=False)
+    p.add_argument("target", help="contest id (e.g. 2043) or file name")
+    p.add_argument("--no-open", action="store_true", help="don't open in the editor")
+    p = add("listen", cmd_listen, ["l"], "receive problems from Competitive Companion", prob=False)
+    p.add_argument("--no-open", action="store_true", help="don't open new files in the editor")
+    add("install", cmd_install, help="symlink cf into ~/.local/bin", prob=False)
+    add("doctor", cmd_doctor, help="check the toolchain end to end", prob=False)
+    add("clean", cmd_clean, help="delete .cache (binaries, PCH)", prob=False)
+
+    a = ap.parse_args()
+    if not getattr(a, "fn", None):
+        ap.print_help()
+        return
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)

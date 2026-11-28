@@ -1,0 +1,6 @@
+{
+    "files.exclude": { "**/.cache": true },
+    "search.exclude": { "**/.cache": true, "**/tests": true },
+    "files.watcherExclude": { "**/.cache/**": true },
+    "files.associations": { "*.hpp": "cpp" }
+}

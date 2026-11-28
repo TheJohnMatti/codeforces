@@ -1,0 +1,57 @@
+{
+    // ⌘⇧B runs "cf: test" on the file you're editing. Other tasks: ⌘⇧P → "Tasks: Run Task".
+    "version": "2.0.0",
+    "options": { "cwd": "${fileDirname}", "env": { "FORCE_COLOR": "1" } },
+    "presentation": { "reveal": "always", "focus": false, "panel": "shared", "clear": true, "showReuseMessage": false },
+    "problemMatcher": { "base": "$gcc", "fileLocation": "absolute" },
+    "tasks": [
+        {
+            "label": "cf: test",
+            "type": "shell",
+            "command": "${workspaceFolder}/cf test '${file}'",
+            "group": { "kind": "build", "isDefault": true }
+        },
+        {
+            "label": "cf: test (fast, real timing)",
+            "type": "shell",
+            "command": "${workspaceFolder}/cf test -f '${file}'"
+        },
+        {
+            "label": "cf: watch",
+            "type": "shell",
+            "command": "${workspaceFolder}/cf watch '${file}'",
+            "isBackground": true,
+            "presentation": { "panel": "dedicated", "clear": true }
+        },
+        {
+            "label": "cf: run (type input)",
+            "type": "shell",
+            "command": "${workspaceFolder}/cf run '${file}'",
+            "presentation": { "focus": true }
+        },
+        {
+            "label": "cf: stress",
+            "type": "shell",
+            "command": "${workspaceFolder}/cf stress '${file}'"
+        },
+        {
+            "label": "cf: copy submission",
+            "type": "shell",
+            "command": "${workspaceFolder}/cf copy '${file}'"
+        },
+        {
+            "label": "cf: submit",
+            "type": "shell",
+            "command": "${workspaceFolder}/cf submit '${file}'"
+        },
+        {
+            "label": "cf: listen (Competitive Companion)",
+            "type": "shell",
+            "command": "${workspaceFolder}/cf listen",
+            "options": { "cwd": "${workspaceFolder}" },
+            "isBackground": true,
+            "problemMatcher": [],
+            "presentation": { "panel": "dedicated", "clear": true }
+        }
+    ]
+}
