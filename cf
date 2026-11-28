@@ -70,6 +70,10 @@ PROFILE_LDFLAGS = {"debug": ["-Wl,-stack_size,0x20000000"], "fast": ["-Wl,-stack
 DEFAULT_TL_MS = 2000
 CC_PORT = 27121  # Competitive Companion posts to this port out of the box
 EDITOR = os.environ.get("CF_EDITOR", "code")  # "none" to never open files
+# Compiler environment without include-path variables (CPLUS_INCLUDE_PATH etc.), so builds and the
+# "does it compile like on Codeforces" check behave the same from any shell.
+COMPILE_ENV = {k: v for k, v in os.environ.items()
+               if k not in ("CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH", "OBJCPLUS_INCLUDE_PATH")}
 RUN_ENV = {
     **os.environ,
     # handle_abort: libc++ hardening failures (vector[] out of range...) get a stack trace too
@@ -291,7 +295,7 @@ def ensure_pch(flags: list[str], tag: str) -> Path | None:
         out.parent.mkdir(parents=True, exist_ok=True)
         tmp = out.with_name(f"{out.name}.{os.getpid()}.tmp")
         r = subprocess.run([CXX, *flags, "-x", "c++-header", str(SHIM), "-o", str(tmp)],
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, env=COMPILE_ENV)
         if r.returncode != 0:
             tmp.unlink(missing_ok=True)
             print(yellow("warning: couldn't precompile <bits/stdc++.h>; compiling without it"))
@@ -316,7 +320,8 @@ def warmup_obj() -> Path:
     if not out.exists():
         out.parent.mkdir(parents=True, exist_ok=True)
         tmp = out.with_name(f"{out.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-        subprocess.run(["clang", "-c", "-O2", "-x", "c", "-", "-o", str(tmp)], input=WARMUP_C, check=True)
+        subprocess.run(["clang", "-c", "-O2", "-x", "c", "-", "-o", str(tmp)], input=WARMUP_C, check=True,
+                       env=COMPILE_ENV)
         os.replace(tmp, out)
     return out
 
@@ -348,7 +353,7 @@ def compile_src(src: Path, profile: str) -> tuple[Path | None, str]:
     def build(use_pch):
         cmd = [CXX, *flags, *color_flags(), *(["-include-pch", str(use_pch)] if use_pch else []),
                str(src), str(warmup_obj()), "-o", str(out), *ldflags]
-        return subprocess.run(cmd, capture_output=True, text=True)
+        return subprocess.run(cmd, capture_output=True, text=True, env=COMPILE_ENV)
 
     t0 = time.perf_counter()
     r = build(pch)
@@ -867,7 +872,7 @@ def check_compiles(path: Path) -> bool:
     flags = [f"-std={STD}", f"-I{sysinc}", "-w"]
     pch = ensure_pch(flags, "check") if BITS_RE.search(path.read_bytes()) else None
     r = subprocess.run([CXX, *flags, *color_flags(), "-fsyntax-only", *(["-include-pch", str(pch)] if pch else []), str(path)],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, env=COMPILE_ENV)
     if r.returncode != 0:
         sys.stdout.write(r.stderr)
     return r.returncode == 0

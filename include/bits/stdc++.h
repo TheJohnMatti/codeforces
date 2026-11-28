@@ -137,10 +137,12 @@ constexpr int __lg(long n) { return 63 - __builtin_clzl((unsigned long)n); }
 constexpr int __lg(unsigned long n) { return 63 - __builtin_clzl(n); }
 constexpr int __lg(long long n) { return 63 - __builtin_clzll((unsigned long long)n); }
 constexpr int __lg(unsigned long long n) { return 63 - __builtin_clzll(n); }
-// libc++'s own std::__gcd only accepts unsigned types; these cover signed ones.
-constexpr int __gcd(int a, int b) { return (int)std::gcd(a, b); }
-constexpr long __gcd(long a, long b) { return (long)std::gcd(a, b); }
-constexpr long long __gcd(long long a, long long b) { return (long long)std::gcd(a, b); }
+// libc++'s own std::__gcd only accepts unsigned types; these cover signed ones. Plain Euclid, exactly
+// like libstdc++'s std::__gcd (no abs), and valid in every standard from C++11 up: plain `g++` on
+// macOS defaults to C++14, where std::gcd doesn't exist yet.
+constexpr int __gcd(int m, int n) { return n == 0 ? m : __gcd(n, m % n); }
+constexpr long __gcd(long m, long n) { return n == 0 ? m : __gcd(n, m % n); }
+constexpr long long __gcd(long long m, long long n) { return n == 0 ? m : __gcd(n, m % n); }
 }  // namespace std
 #endif
 
