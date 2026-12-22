@@ -1,0 +1,4 @@
+# This checkout is shared between macOS and Windows, where core.autocrlf=true would hand out a
+# CRLF working copy. Python tolerates that, but `#!/usr/bin/env python3` followed by a CR does not,
+# so `cf` has to stay LF to remain runnable as ./cf on the Mac side.
+cf text eol=lf
