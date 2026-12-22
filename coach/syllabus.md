@@ -19,7 +19,7 @@ Legend:
 - 🟨 fix the pivot + prefix/suffix (2114G)
 - ✅ interactive (1254C; 2193G in repo)
 - 🟨 constructive: find the invariant or removal rule (1919D needed the code) 🎯 retry 963B
-- 🎯 reverse the process (undo steps are local when forward steps have many choices)
+- ✅ reverse the process (1139E) (undo steps are local when forward steps have many choices)
 - ⬜ binary search on the answer · ⬜ parallel binary search · ⬜ two pointers / sliding window
 - ⬜ meet in the middle · ⬜ divide & conquer / CDQ · ⬜ sqrt decomposition
 - ⬜ contribution technique · ⬜ offline sweep line · ⬜ ternary search
@@ -43,7 +43,7 @@ Legend:
 - ⬜ 0-1 BFS · ⬜ MST and Kruskal tricks · ⬜ LCA / binary lifting · ⬜ Euler tour + segment tree
 - ⬜ HLD · 🎯 centroid decomposition · ⬜ DSU on tree · ⬜ virtual tree
 - ⬜ SCC / condensation · ⬜ 2-SAT · ⬜ bridges / articulation points / BCC · ⬜ Euler path
-- ⬜ functional graphs · 🎯 max flow / min cut · 🎯 bipartite matching / König · ⬜ min-cost flow
+- ⬜ functional graphs · 🎯 max flow / min cut · 🟨 bipartite matching (1139E: Kuhn derived with guidance, AC) · ⬜ König / Hopcroft–Karp · ⬜ min-cost flow
 
 ## Strings
 - 🟨 prefix function / KMP automaton (1721E: solution given) 🎯 retry 1015F

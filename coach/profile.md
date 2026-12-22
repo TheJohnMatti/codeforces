@@ -18,6 +18,7 @@ Living assessment. Updated after each day's results. See `log.md` for the daily 
 | 1342E Placing Rooks | 2300 | AC after hint 1 + discussion | reduction to surjections was theirs; stuck on counting "every chosen column used" exactly; 2 overcounting formulas, then 2 code bugs |
 | 1083E Fair Nut and Rectangles | 2400 | AC after hint 1 | needed the DP state (last chosen rectangle); recognized the convex hull trick and the monotone deque from the recurrence |
 | 1254C Point Ordering | 2300 | AC, idea alone, 0 hints | constructive interactive geometry; used the query limit to work out that areas must do the sorting, then split at the peak to make area monotone |
+| 1139E Maximize Mex | 2400 | AC with guidance on the tool | matching was new: derived augmenting paths through guided questions; graph model and reversed days were theirs |
 | 1625D Binary Spiders | 2300 | AC, idea alone, 0 hints; 1 WA from 2 bugs | built the case split on the first differing bit vs k's top bit, then the grouping and the at-most-2-per-group bound |
 
 ## Strengths
