@@ -19,3 +19,13 @@ Don't read a problem's line until you've solved it. It names the approach.
 4. 1101G: xor basis over prefix xors.
 5. 123D: suffix array + LCP, or suffix automaton occurrence counts.
 6. 1082G: min cut (maximum weight closure).
+
+## Day 3 · 2026-12-22
+
+1. 1254C: cross product / orientation, interactive.
+2. 1139E: reverse the process + incremental bipartite matching.
+3. 1202E: Aho–Corasick on the strings and on their reversals.
+4. 914E: centroid decomposition with parity masks.
+5. 1251F: binomials + NTT.
+6. 1043F: divisor inclusion–exclusion (Möbius) over a small answer bound.
+7. 1140F: offline segment tree over time + DSU with rollback.

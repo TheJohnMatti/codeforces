@@ -37,3 +37,19 @@ Topics (shuffled, not mapped to problems): xor basis · min cut · constructive 
 | 4 | [1101G (Zero XOR Subset)-less](https://codeforces.com/problemset/problem/1101/G) | 2300 | | | | |
 | 5 | [123D String](https://codeforces.com/problemset/problem/123/D) | 2300 | | | | |
 | 6 | [1082G Petya and Graph](https://codeforces.com/problemset/problem/1082/G) | 2400 | | | | |
+
+## Day 3 · set 2026-12-22 · seven topics, all new, harder (user asked for more aggressive)
+
+Day 2 results not reported yet when this was set.
+
+Topics (shuffled, not mapped to problems): centroid decomposition · Aho–Corasick · orientation / cross product · DSU with rollback · FFT / NTT · bipartite matching · Möbius / divisor inclusion–exclusion
+
+| # | problem | rating | result | time | hints | WAs |
+|---|---|---|---|---|---|---|
+| 1 | [1254C Point Ordering](https://codeforces.com/problemset/problem/1254/C) | 2300 | | | | |
+| 2 | [1139E Maximize Mex](https://codeforces.com/problemset/problem/1139/E) | 2400 | | | | |
+| 3 | [1202E You Are Given Some Strings...](https://codeforces.com/problemset/problem/1202/E) | 2400 | | | | |
+| 4 | [914E Palindromes in a Tree](https://codeforces.com/problemset/problem/914/E) | 2400 | | | | |
+| 5 | [1251F Red-White Fence](https://codeforces.com/problemset/problem/1251/F) | 2500 | | | | |
+| 6 | [1043F Make It One](https://codeforces.com/problemset/problem/1043/F) | 2500 | | | | |
+| 7 | [1140F Extending Set of Points](https://codeforces.com/problemset/problem/1140/F) | 2600 | | | | |

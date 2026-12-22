@@ -40,11 +40,11 @@ Living assessment. Updated after each day's results. See `log.md` for the daily 
 
 - **Breadth mode** (user request, 2026-11-30): treat the user as a genius who needs little repetition.
   Cover every topic in `syllabus.md` as fast as possible:
-  - Each day: 5–6 distinct topics, mostly new ones.
+  - Each day: 7 distinct topics, mostly new ones (raised from 5–6 on 2026-12-22 at the user's request).
   - No warm-ups.
   - One solid solo solve marks a topic done.
   - A failed topic gets one retry within 3 days, on a different problem.
-  - Ratings start at 2100–2400 and rise once a day goes 4/6 solved alone.
+  - Ratings: 2300–2600 from Day 3 on.
 - List the day's topics shuffled and not mapped to problems. Working out which tool fits is part of the exercise. The mapping goes in `spoilers.md`.
 - Coaching content is CP knowledge only: techniques, proofs, counterexamples, complexity, implementation details. No process, habit or mindset notes.
 - Hints only, as a ladder (smallest hint first), unless the user explicitly asks for the solution. If a technique is new to them, the first hint may name it and link a primer.
