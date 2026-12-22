@@ -1,5 +1,9 @@
 {
-    // ⌘⇧B runs "cf: test" on the file you're editing. Other tasks: ⌘⇧P → "Tasks: Run Task".
+    // ⌘⇧B (Ctrl+Shift+B on Windows) runs "cf: test" on the file you're editing.
+    // The other tasks: ⌘⇧P / Ctrl+Shift+P → "Tasks: Run Task".
+    //
+    // The "windows" variants run `python cf` by absolute path, so they work in PowerShell
+    // whether or not ~/.local/bin has made it onto PATH yet.
     "version": "2.0.0",
     "options": { "cwd": "${fileDirname}", "env": { "FORCE_COLOR": "1" } },
     "presentation": { "reveal": "always", "focus": false, "panel": "shared", "clear": true, "showReuseMessage": false },
@@ -9,17 +13,20 @@
             "label": "cf: test",
             "type": "shell",
             "command": "${workspaceFolder}/cf test '${file}'",
+            "windows": { "command": "python \"${workspaceFolder}/cf\" test \"${file}\"" },
             "group": { "kind": "build", "isDefault": true }
         },
         {
             "label": "cf: test (fast, real timing)",
             "type": "shell",
-            "command": "${workspaceFolder}/cf test -f '${file}'"
+            "command": "${workspaceFolder}/cf test -f '${file}'",
+            "windows": { "command": "python \"${workspaceFolder}/cf\" test -f \"${file}\"" }
         },
         {
             "label": "cf: watch",
             "type": "shell",
             "command": "${workspaceFolder}/cf watch '${file}'",
+            "windows": { "command": "python \"${workspaceFolder}/cf\" watch \"${file}\"" },
             "isBackground": true,
             "presentation": { "panel": "dedicated", "clear": true }
         },
@@ -27,27 +34,32 @@
             "label": "cf: run (type input)",
             "type": "shell",
             "command": "${workspaceFolder}/cf run '${file}'",
+            "windows": { "command": "python \"${workspaceFolder}/cf\" run \"${file}\"" },
             "presentation": { "focus": true }
         },
         {
             "label": "cf: stress",
             "type": "shell",
-            "command": "${workspaceFolder}/cf stress '${file}'"
+            "command": "${workspaceFolder}/cf stress '${file}'",
+            "windows": { "command": "python \"${workspaceFolder}/cf\" stress \"${file}\"" }
         },
         {
             "label": "cf: copy submission",
             "type": "shell",
-            "command": "${workspaceFolder}/cf copy '${file}'"
+            "command": "${workspaceFolder}/cf copy '${file}'",
+            "windows": { "command": "python \"${workspaceFolder}/cf\" copy \"${file}\"" }
         },
         {
             "label": "cf: submit",
             "type": "shell",
-            "command": "${workspaceFolder}/cf submit '${file}'"
+            "command": "${workspaceFolder}/cf submit '${file}'",
+            "windows": { "command": "python \"${workspaceFolder}/cf\" submit \"${file}\"" }
         },
         {
             "label": "cf: listen (Competitive Companion)",
             "type": "shell",
             "command": "${workspaceFolder}/cf listen",
+            "windows": { "command": "python \"${workspaceFolder}/cf\" listen" },
             "options": { "cwd": "${workspaceFolder}" },
             "isBackground": true,
             "problemMatcher": [],

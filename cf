@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""cf: competitive programming toolkit for this repo, tuned for macOS + Apple clang.
+"""cf: competitive programming toolkit for this repo (macOS, Windows and Linux).
 
   cf listen            receive problems + samples from Competitive Companion (Chrome)
   cf new 2043          scaffold every problem of contest 2043 from the Codeforces API
   cf new name          new solution file from templates/solution.cpp
-  cf t [prob]          compile (sanitizers + PCH, cached) and run all tests
+  cf t [prob]          compile (hardened build + PCH, cached) and run all tests
   cf t -f [prob]       same, but -O2 build with real timings
   cf w [prob]          re-run tests every time you save
   cf r [prob]          compile and run with your keyboard as stdin
@@ -21,6 +21,7 @@ Stdlib-only Python 3.9+; no installs needed.
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import json
 import os
@@ -34,6 +35,13 @@ import threading
 import time
 from pathlib import Path
 
+WINDOWS = os.name == "nt"
+MACOS = sys.platform == "darwin"
+EXE = ".exe" if WINDOWS else ""
+# close_fds=False lets Python use posix_spawn (much cheaper than fork on macOS); on Windows the
+# same setting would make every open handle inheritable by the child, so keep the default there.
+CLOSE_FDS = WINDOWS
+
 ROOT = Path(__file__).resolve().parent
 INCLUDE = ROOT / "include"
 LIB = ROOT / "lib"
@@ -42,34 +50,15 @@ CACHE = ROOT / ".cache"
 SHIM = INCLUDE / "bits" / "stdc++.h"
 
 # ── configuration ─────────────────────────────────────────────────────────────
-CXX = os.environ.get("CF_CXX", "clang++")
+# clang on macOS (it is what Xcode installs), GCC everywhere else: GCC is what Codeforces runs,
+# and on Windows MinGW's g++ is the only one of the two with a complete C++20 standard library.
+CXX = os.environ.get("CF_CXX", "clang++" if MACOS else "g++")
 STD = os.environ.get("CF_STD", "c++20")
-WARNINGS = [
-    "-Wall", "-Wextra", "-Wshadow",
-    # noise in CP code:
-    "-Wno-sign-compare", "-Wno-unused-parameter", "-Wno-unused-const-variable",
-    "-Wno-unknown-pragmas", "-Wno-ignored-pragmas",
-]
-BASE_FLAGS = [f"-std={STD}", "-DLOCAL", f"-I{INCLUDE}", f"-I{LIB}", "-ferror-limit=10", *WARNINGS]
-PROFILES = {
-    # Catches out-of-bounds (even inside a vector's capacity), signed overflow, use-after-free,
-    # stack overflow, end() dereference... and reports file:line. -O0 compiles ~40% faster than
-    # -O1 and catches the same bugs; it only runs slower, and timing is what -f is for.
-    "debug": [
-        "-O0", "-g", "-fno-omit-frame-pointer",
-        "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
-        "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_DEBUG",
-    ],
-    # What Codeforces runs (-O2). Use for timing.
-    "fast": ["-O2"],
-}
-# macOS gives the main thread 8 MB of stack, so a 1e6-deep DFS crashes locally but passes on
-# Codeforces (256 MB). fast links with the same 256 MB. Sanitizer frames are ~3x bigger, so debug
-# gets 512 MB (the arm64 maximum) to avoid false stack overflows.
-PROFILE_LDFLAGS = {"debug": ["-Wl,-stack_size,0x20000000"], "fast": ["-Wl,-stack_size,0x10000000"]}
+PROFILE_NAMES = ("debug", "fast")
 DEFAULT_TL_MS = 2000
 CC_PORT = 27121  # Competitive Companion posts to this port out of the box
 EDITOR = os.environ.get("CF_EDITOR", "code")  # "none" to never open files
+USE_PCH = os.environ.get("CF_PCH", "1") != "0"
 # Compiler environment without include-path variables (CPLUS_INCLUDE_PATH etc.), so builds and the
 # "does it compile like on Codeforces" check behave the same from any shell.
 COMPILE_ENV = {k: v for k, v in os.environ.items()
@@ -79,8 +68,36 @@ RUN_ENV = {
     # handle_abort: libc++ hardening failures (vector[] out of range...) get a stack trace too
     "ASAN_OPTIONS": "detect_leaks=0:halt_on_error=1:print_summary=1:handle_abort=1",
     "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1",
-    "MallocNanoZone": "0",  # silences the macOS "nano zone abandoned" warning under ASan
 }
+if MACOS:
+    RUN_ENV["MallocNanoZone"] = "0"  # silences the "nano zone abandoned" warning under ASan
+
+
+def _win_console_setup():
+    import ctypes
+    k = ctypes.windll.kernel32
+    for std_handle in (-11, -12):  # stdout, stderr
+        h = k.GetStdHandle(std_handle)
+        mode = ctypes.c_uint32()
+        if k.GetConsoleMode(h, ctypes.byref(mode)):
+            k.SetConsoleMode(h, mode.value | 0x0004)  # ENABLE_VIRTUAL_TERMINAL_PROCESSING: colors
+    # Child processes inherit the error mode, so a crashing test dies with its status instead of
+    # popping up "program has stopped working" and stalling the whole run.
+    k.SetErrorMode(0x0001 | 0x0002)  # SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX
+
+
+if WINDOWS:
+    for _stream in (sys.stdin, sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")  # so the box drawing survives a pipe
+        except (AttributeError, OSError):
+            pass
+    try:
+        _win_console_setup()
+    except Exception:
+        pass
+EOF_KEY = "Ctrl-Z then Enter" if WINDOWS else "Ctrl-D"
+PASTE_KEY = "Ctrl-V" if WINDOWS else "⌘V"
 
 # ── output helpers ────────────────────────────────────────────────────────────
 COLOR = ("FORCE_COLOR" in os.environ) or (sys.stdout.isatty() and "NO_COLOR" not in os.environ)
@@ -113,6 +130,23 @@ def term_width() -> int:
 
 def trunc(s: str, w: int) -> str:
     return s if len(s) <= w else s[: max(1, w - 1)] + "…"
+
+
+def read_text(p: Path, errors: str = "strict") -> str:
+    """Read UTF-8, never the locale's code page: Windows defaults to cp1252, which can't even
+    hold the accents in a Codeforces problem title, let alone a Cyrillic one."""
+    return p.read_text(encoding="utf-8", errors=errors)
+
+
+def write_text(p: Path, s: str):
+    """Write UTF-8 with LF endings, so test files and submissions look the same on every OS."""
+    with open(p, "w", encoding="utf-8", newline="\n") as f:
+        f.write(s)
+
+
+def strip_bom(s: str) -> str:
+    """PowerShell pipes UTF-8 with a BOM; left in place it makes `cin >> n` fail on test 1."""
+    return s[1:] if s.startswith("\ufeff") else s
 
 
 def sha(*parts) -> str:
@@ -185,7 +219,7 @@ def list_tests(src: Path) -> list[tuple[Path, Path | None]]:
 
 def load_meta(src: Path) -> dict:
     try:
-        return json.loads((tests_dir(src) / "meta.json").read_text())
+        return json.loads(read_text(tests_dir(src) / "meta.json"))
     except (OSError, ValueError):
         return {}
 
@@ -198,7 +232,7 @@ URL_RE = re.compile(r"https?://codeforces\.com/(?:contest|gym|problemset/problem
 
 
 def problem_url(src: Path) -> str | None:
-    head = "\n".join(src.read_text(errors="replace").splitlines()[:5])
+    head = "\n".join(read_text(src, "replace").splitlines()[:5])
     m = URL_RE.search(head)
     return m.group(0) if m else load_meta(src).get("url")
 
@@ -211,7 +245,7 @@ def slug(s: str) -> str:
 
 def write_template(tpl: Path, dest: Path, header: list[str] = ()) -> tuple[int, int]:
     """Copy a template; `$0` marks the cursor. Returns (line, col) of the cursor."""
-    text = tpl.read_text()
+    text = read_text(tpl)
     if header:
         text = "\n".join(header) + "\n" + text
     i = text.find("$0")
@@ -221,33 +255,102 @@ def write_template(tpl: Path, dest: Path, header: list[str] = ()) -> tuple[int, 
         col = i - text.rfind("\n", 0, i)
         text = text.replace("$0", "", 1)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(text)
+    write_text(dest, text)
     return line, col
 
 
 def cursor_line(src: Path) -> tuple[int, int]:
     """Where to put the cursor in an existing file: inside solve() if empty, else top."""
-    lines = src.read_text(errors="replace").splitlines()
+    lines = read_text(src, "replace").splitlines()
     for i, l in enumerate(lines):
         if re.match(r"\s*void solve\(\)\s*\{", l) and i + 1 < len(lines):
             return i + 2, len(lines[i + 1]) + 1
     return 1, 1
 
 
+VSCODE_FALLBACKS = (
+    "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code",
+    str(Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Microsoft VS Code" / "bin" / "code.cmd"),
+    r"C:\Program Files\Microsoft VS Code\bin\code.cmd",
+)
+
+
 def editor_exe() -> str | None:
     if EDITOR in ("", "none"):
         return None
     if EDITOR == "code":
-        exe = shutil.which("code") or "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"
-        return exe if Path(exe).exists() else None
+        return next((c for c in (shutil.which("code"), *VSCODE_FALLBACKS) if c and Path(c).exists()), None)
     return shutil.which(EDITOR)
 
 
 def open_in_editor(path: Path, line: int = 1, col: int = 1):
     exe = editor_exe()
-    if exe:
-        subprocess.Popen([exe, str(ROOT), "-g", f"{path}:{line}:{col}"],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if not exe:
+        return
+    cmd = [exe, str(ROOT), "-g", f"{path}:{line}:{col}"]
+    if WINDOWS and Path(exe).suffix.lower() in (".cmd", ".bat"):
+        cmd = ["cmd", "/c", *cmd]  # CreateProcess can't launch a batch file on its own
+    subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def win_set_clipboard(text: str) -> bool:
+    """Set the clipboard through Win32 directly. clip.exe is the obvious alternative, but it
+    decodes its input with the console code page unless you hand it a UTF-16 BOM - which it then
+    pastes as a literal U+FEFF at the top of the submission."""
+    import ctypes
+    from ctypes import wintypes
+    u32, k32 = ctypes.windll.user32, ctypes.windll.kernel32
+    k32.GlobalAlloc.restype, k32.GlobalLock.restype = wintypes.HGLOBAL, ctypes.c_void_p
+    k32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    k32.GlobalLock.argtypes = k32.GlobalUnlock.argtypes = k32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+    u32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HGLOBAL]
+    data = text.replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-16-le") + b"\0\0"
+    h = k32.GlobalAlloc(0x0002, len(data))  # GMEM_MOVEABLE
+    if not h:
+        return False
+    ctypes.memmove(k32.GlobalLock(h), data, len(data))
+    k32.GlobalUnlock(h)
+    if not u32.OpenClipboard(None):
+        k32.GlobalFree(h)
+        return False
+    try:
+        u32.EmptyClipboard()
+        if not u32.SetClipboardData(13, h):  # CF_UNICODETEXT; on success Windows owns the handle
+            k32.GlobalFree(h)
+            return False
+    finally:
+        u32.CloseClipboard()
+    return True
+
+
+def copy_to_clipboard(text: str):
+    if MACOS:
+        subprocess.run(["pbcopy"], input=text.encode(), check=True)
+        return
+    if WINDOWS:
+        try:
+            if win_set_clipboard(text):
+                return
+        except Exception:
+            pass
+        subprocess.run(["powershell", "-NoProfile", "-Command",
+                        "Set-Clipboard -Value ([Console]::In.ReadToEnd())"],
+                       input=text.encode(), check=True)
+        return
+    for cmd in (["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "-ib"]):
+        if shutil.which(cmd[0]):
+            subprocess.run(cmd, input=text.encode(), check=True)
+            return
+    die("no clipboard tool found (install wl-clipboard or xclip); `cf c -p` prints instead")
+
+
+def open_url(url: str):
+    if MACOS:
+        subprocess.run(["open", url])
+    elif WINDOWS:
+        os.startfile(url)
+    else:
+        subprocess.run(["xdg-open", url])
 
 
 # ── compiling ─────────────────────────────────────────────────────────────────
@@ -269,7 +372,7 @@ def local_deps(src: Path) -> list[Path]:
     stack = [src]
     while stack:
         f = stack.pop()
-        for name in INCLUDE_RE.findall(f.read_text(errors="replace")):
+        for name in INCLUDE_RE.findall(read_text(f, "replace")):
             h = find_header(name, f.parent)
             if h and h not in seen and h != src:
                 seen.append(h)
@@ -277,34 +380,161 @@ def local_deps(src: Path) -> list[Path]:
     return seen
 
 
+@functools.lru_cache(maxsize=None)
 def toolchain_key() -> str:
-    return sha(shutil.which(CXX) or CXX, SHIM.read_bytes())
+    exe = shutil.which(CXX)
+    st = Path(exe).stat() if exe else None
+    return sha(exe or CXX, st.st_mtime_ns if st else 0, st.st_size if st else 0, SHIM.read_bytes())
+
+
+# ── what can this compiler do? ────────────────────────────────────────────────
+# The right flags depend on the compiler *and* on its standard library, and neither is guessable
+# from the name: clang uses libstdc++ on Windows and Linux, and MinGW ships no sanitizer runtime
+# at all. So ask the compiler once and keep the answers next to the build cache.
+def _detect_stdlib() -> str:
+    src = ("#include <cstddef>\n"
+           "#if defined(_LIBCPP_VERSION)\ncf:libc++\n"
+           "#elif defined(__GLIBCXX__)\ncf:libstdc++\n#endif\n")
+    r = subprocess.run([CXX, f"-std={STD}", "-E", "-P", "-x", "c++", "-"], input=src,
+                       capture_output=True, text=True, env=COMPILE_ENV)
+    return "libc++" if "cf:libc++" in r.stdout else "libstdc++"
+
+
+def _detect_sanitizers() -> bool:
+    """Are there ASan/UBSan runtimes to link against? (MinGW's GCC and clang builds have none.)"""
+    with tempfile.TemporaryDirectory() as td:
+        src = Path(td) / "probe.cpp"
+        write_text(src, "int main() { return 0; }\n")
+        r = subprocess.run([CXX, f"-std={STD}", "-fsanitize=address,undefined", str(src),
+                            "-o", str(Path(td) / ("probe" + EXE))],
+                           capture_output=True, text=True, env=COMPILE_ENV)
+        return r.returncode == 0
+
+
+@functools.lru_cache(maxsize=None)
+def probe() -> dict:
+    cached = CACHE / f"toolchain-{toolchain_key()[:16]}.json"
+    try:
+        return json.loads(read_text(cached))
+    except (OSError, ValueError):
+        pass
+    if not shutil.which(CXX):
+        die(f"compiler '{CXX}' not found; install one or point CF_CXX at it")
+    banner = subprocess.run([CXX, "--version"], capture_output=True, text=True).stdout.splitlines()
+    first = banner[0] if banner else Path(CXX).name
+    info = {"banner": first, "clang": "clang" in first.lower(),
+            "stdlib": _detect_stdlib(), "sanitizers": _detect_sanitizers()}
+    try:
+        CACHE.mkdir(parents=True, exist_ok=True)
+        write_text(cached, json.dumps(info, indent=2) + "\n")
+    except OSError:
+        pass
+    return info
+
+
+def warning_flags() -> list[str]:
+    w = ["-Wall", "-Wextra", "-Wshadow",
+         # noise in CP code:
+         "-Wno-sign-compare", "-Wno-unused-parameter", "-Wno-unknown-pragmas"]
+    return w + (["-Wno-unused-const-variable", "-Wno-ignored-pragmas"] if probe()["clang"]
+                else ["-Wno-unused-but-set-variable", "-Wno-pragmas"])
+
+
+def base_flags() -> list[str]:
+    limit = "-ferror-limit=10" if probe()["clang"] else "-fmax-errors=10"
+    return [f"-std={STD}", "-DLOCAL", f"-I{INCLUDE}", f"-I{LIB}", limit, *warning_flags()]
+
+
+def profile_flags(profile: str) -> list[str]:
+    """debug catches out-of-bounds (even inside a vector's capacity), signed overflow,
+    use-after-free, stack overflow and end() dereference, and reports file:line. -O0 compiles ~40%
+    faster than -O1 and catches the same bugs; it only runs slower, and timing is what -f is for.
+    fast is what Codeforces runs (-O2); use it for timing."""
+    if profile == "fast":
+        return ["-O2"]
+    f = ["-O0", "-g", "-fno-omit-frame-pointer"]
+    if probe()["sanitizers"]:
+        f += ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
+    if probe()["stdlib"] == "libc++":
+        f += ["-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_DEBUG"]
+    elif os.environ.get("CF_NO_GLIBCXX_DEBUG") == "1":
+        f += ["-D_GLIBCXX_ASSERTIONS"]
+    else:
+        # _GLIBCXX_DEBUG checks vector/string indexing and iterator misuse. Without a sanitizer
+        # runtime (MinGW has none) it is the only out-of-bounds check there is. It changes
+        # std::vector's layout, which upsets __gnu_pbds: CF_NO_GLIBCXX_DEBUG=1 turns it off.
+        f += ["-D_GLIBCXX_DEBUG"]
+    return f
+
+
+def profile_ldflags(profile: str) -> list[str]:
+    """macOS gives the main thread 8 MB of stack and Windows 1 MB, so a 1e6-deep DFS crashes
+    locally but passes on Codeforces (256 MB). Link with that same 256 MB; sanitizer frames are
+    ~3x bigger, so the debug build gets 512 MB (the arm64 maximum) to avoid false overflows."""
+    stack = 0x20000000 if profile == "debug" and probe()["sanitizers"] else 0x10000000
+    if MACOS:
+        return [f"-Wl,-stack_size,{stack:#x}"]
+    if WINDOWS:
+        return [f"-Wl,--stack,{stack}"]  # a PE stack reserve is committed lazily, so it is free
+    return []  # Linux: the main thread's stack size comes from ulimit, not the linker
 
 
 def color_flags() -> list[str]:
-    return ["-fcolor-diagnostics"] if COLOR else ["-fno-color-diagnostics"]
+    if probe()["clang"]:
+        return ["-fcolor-diagnostics"] if COLOR else ["-fno-color-diagnostics"]
+    return ["-fdiagnostics-color=always"] if COLOR else ["-fdiagnostics-color=never"]
 
 
-def ensure_pch(flags: list[str], tag: str) -> Path | None:
-    """Precompile <bits/stdc++.h> once per flag set: ~0.6 s compiles become ~0.1 s."""
+def pch_path(flags: list[str], tag: str) -> Path:
     key = sha(toolchain_key(), *flags)[:16]
-    out = CACHE / "pch" / f"{tag}-{key}.pch"
+    return CACHE / "pch" / (f"{tag}-{key}.pch" if probe()["clang"] else f"{tag}-{key}")
+
+
+def pch_flags(flags: list[str], tag: str) -> list[str]:
+    """Precompile <bits/stdc++.h> once per flag set (~1.2 s compiles become ~0.4 s) and return the
+    flags that use it, or [] if it couldn't be built.
+
+    clang takes a .pch file directly. GCC instead looks for <header>.gch beside the header it is
+    about to include, so for GCC the cache holds a copy of the shim next to its .gch and that
+    directory goes first on the include path."""
+    if not USE_PCH:
+        return []
+    clang = probe()["clang"]
+    out = pch_path(flags, tag)
+    use = ["-include-pch", str(out)] if clang else [f"-I{out}"]
     with _pch_lock:
-        if out.exists():
-            return out
-        out.parent.mkdir(parents=True, exist_ok=True)
-        tmp = out.with_name(f"{out.name}.{os.getpid()}.tmp")
-        r = subprocess.run([CXX, *flags, "-x", "c++-header", str(SHIM), "-o", str(tmp)],
-                           capture_output=True, text=True, env=COMPILE_ENV)
+        if (out if clang else out / "bits" / "stdc++.h.gch").exists():
+            return use
+        if clang:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            tmp = out.with_name(f"{out.name}.{os.getpid()}.tmp")
+            cmd = [CXX, *flags, "-x", "c++-header", str(SHIM), "-o", str(tmp)]
+        else:
+            hdr = out / "bits" / "stdc++.h"
+            hdr.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(SHIM, hdr)
+            tmp = hdr.with_name(f"stdc++.h.gch.{os.getpid()}.tmp")
+            cmd = [CXX, f"-I{out}", *flags, "-x", "c++-header", str(hdr), "-o", str(tmp)]
+        r = subprocess.run(cmd, capture_output=True, text=True, env=COMPILE_ENV)
         if r.returncode != 0:
             tmp.unlink(missing_ok=True)
+            if not clang:
+                shutil.rmtree(out, ignore_errors=True)
             print(yellow("warning: couldn't precompile <bits/stdc++.h>; compiling without it"))
             print(dim(r.stderr.strip()[:2000]))
-            return None
-        for old in out.parent.glob(f"{tag}-*.pch"):
-            old.unlink(missing_ok=True)
-        os.replace(tmp, out)
-        return out
+            return []
+        for old in out.parent.glob(f"{tag}-*"):  # one PCH per tag; older ones are dead weight
+            if old != out and not old.name.startswith(out.name):
+                shutil.rmtree(old, ignore_errors=True) if old.is_dir() else old.unlink(missing_ok=True)
+        os.replace(tmp, out if clang else out / "bits" / "stdc++.h.gch")
+        return use
+
+
+def drop_pch(flags: list[str], tag: str):
+    """Throw away a PCH the compiler just rejected (it goes stale after a toolchain update)."""
+    out = pch_path(flags, tag)
+    with _pch_lock:
+        shutil.rmtree(out, ignore_errors=True) if out.is_dir() else out.unlink(missing_ok=True)
 
 
 WARMUP_C = b"""#include <stdlib.h>
@@ -313,9 +543,12 @@ __attribute__((constructor(101))) static void cf_warmup(void) { if (getenv("CF_W
 """
 
 
-def warmup_obj() -> Path:
+def warmup_obj() -> Path | None:
     """Tiny object linked into every local binary: with CF_WARMUP=1 set it exits before main.
-    Never part of what you submit."""
+    macOS only, since that is the only place with a first-run check to pay off; never part of
+    what you submit."""
+    if not MACOS:
+        return None
     out = CACHE / "obj" / f"warmup-{sha(toolchain_key(), WARMUP_C)[:12]}.o"
     if not out.exists():
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -329,6 +562,8 @@ def warmup_obj() -> Path:
 def warm_up(binary: Path):
     """macOS checks every new executable the first time it runs (~150-250 ms). Pay that here,
     exiting before main, so the first test's time is real."""
+    if not MACOS:
+        return
     try:
         subprocess.run([str(binary)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL, env={**RUN_ENV, "CF_WARMUP": "1"}, timeout=5)
@@ -338,28 +573,29 @@ def warm_up(binary: Path):
 
 def compile_src(src: Path, profile: str) -> tuple[Path | None, str]:
     """Returns (binary or None, short note). Binaries are cached by content hash."""
-    flags = BASE_FLAGS + PROFILES[profile]
+    flags = base_flags() + profile_flags(profile)
     text = src.read_bytes()
     deps = local_deps(src)
-    ldflags = PROFILE_LDFLAGS[profile]
+    ldflags = profile_ldflags(profile)
     key = sha(toolchain_key(), *flags, *ldflags, text, *[d.read_bytes() for d in deps])[:16]
     tag = f"{src.stem}-{sha(src)[:6]}-{profile}"
-    out = CACHE / "bin" / f"{tag}-{key}"
+    out = CACHE / "bin" / f"{tag}-{key}{EXE}"
     if out.exists():
         return out, "cached"
     out.parent.mkdir(parents=True, exist_ok=True)
-    pch = ensure_pch(flags, profile) if BITS_RE.search(text) else None
+    pch = pch_flags(flags, profile) if BITS_RE.search(text) else []
+    warmup = warmup_obj()
 
     def build(use_pch):
-        cmd = [CXX, *flags, *color_flags(), *(["-include-pch", str(use_pch)] if use_pch else []),
-               str(src), str(warmup_obj()), "-o", str(out), *ldflags]
+        cmd = [CXX, *use_pch, *flags, *color_flags(), str(src), *([str(warmup)] if warmup else []),
+               "-o", str(out), *ldflags]
         return subprocess.run(cmd, capture_output=True, text=True, env=COMPILE_ENV)
 
     t0 = time.perf_counter()
     r = build(pch)
-    if r.returncode != 0 and pch and re.search(r"precompiled|PCH|AST file|module file", r.stderr):
-        pch.unlink(missing_ok=True)  # stale after a toolchain update; rebuild and retry once
-        r = build(ensure_pch(flags, profile))
+    if r.returncode != 0 and pch and re.search(r"precompiled|PCH|AST file|module file|\.gch", r.stderr):
+        drop_pch(flags, profile)  # stale after a toolchain update; rebuild and retry once
+        r = build(pch_flags(flags, profile))
     dt = time.perf_counter() - t0
     if r.stderr.strip():
         sys.stdout.write(r.stderr if r.stderr.endswith("\n") else r.stderr + "\n")
@@ -377,8 +613,29 @@ class Run:
     __slots__ = ("out", "err", "ms", "mem_mb", "rc", "sig", "timed_out")
 
 
+def peak_mem_mb(p: subprocess.Popen) -> float:
+    """Peak working set of a finished process on Windows. Popen keeps the process handle open
+    until it is garbage collected, which is the only window in which this can be asked."""
+    import ctypes
+
+    class PMC(ctypes.Structure):
+        _fields_ = [("cb", ctypes.c_uint32), ("PageFaultCount", ctypes.c_uint32)] + [
+            (n, ctypes.c_size_t) for n in
+            ("PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage", "QuotaPagedPoolUsage",
+             "QuotaPeakNonPagedPoolUsage", "QuotaNonPagedPoolUsage", "PagefileUsage", "PeakPagefileUsage")]
+
+    pmc = PMC()
+    pmc.cb = ctypes.sizeof(PMC)
+    try:
+        if ctypes.windll.psapi.GetProcessMemoryInfo(int(p._handle), ctypes.byref(pmc), pmc.cb):
+            return pmc.PeakWorkingSetSize / (1 << 20)
+    except Exception:
+        pass
+    return 0.0
+
+
 def execute(binary: Path, input_path: Path | None, hard_limit_s: float, data: bytes | None = None) -> Run:
-    """Run with a hard kill timer; measures wall time and peak memory (via wait4)."""
+    """Run with a hard kill timer; measures wall time and peak memory."""
     res = Run()
     with tempfile.TemporaryFile() as fout, tempfile.TemporaryFile() as ferr:
         if data is not None:
@@ -389,29 +646,43 @@ def execute(binary: Path, input_path: Path | None, hard_limit_s: float, data: by
             fin = open(input_path, "rb") if input_path else open(os.devnull, "rb")
         with fin:
             t0 = time.perf_counter()
-            p = subprocess.Popen([str(binary)], stdin=fin, stdout=fout, stderr=ferr, env=RUN_ENV, close_fds=False)
-            fired = threading.Event()
-            lock = threading.Lock()
-            done = [False]
+            p = subprocess.Popen([str(binary)], stdin=fin, stdout=fout, stderr=ferr, env=RUN_ENV,
+                                 close_fds=CLOSE_FDS)
+            if WINDOWS:
+                res.timed_out = False
+                try:
+                    p.wait(timeout=hard_limit_s)
+                except subprocess.TimeoutExpired:
+                    res.timed_out = True
+                    p.kill()
+                    p.wait()
+                res.ms = (time.perf_counter() - t0) * 1000
+                res.mem_mb = peak_mem_mb(p)
+                res.sig = 0  # Windows reports a crash as an exit status, not a signal
+                res.rc = p.returncode
+            else:
+                fired = threading.Event()
+                lock = threading.Lock()
+                done = [False]
 
-            def kill():
+                def kill():
+                    with lock:
+                        if not done[0]:
+                            fired.set()
+                            os.kill(p.pid, signal.SIGKILL)
+
+                timer = threading.Timer(hard_limit_s, kill)
+                timer.start()
+                _, status, ru = os.wait4(p.pid, 0)
                 with lock:
-                    if not done[0]:
-                        fired.set()
-                        os.kill(p.pid, signal.SIGKILL)
-
-            timer = threading.Timer(hard_limit_s, kill)
-            timer.start()
-            _, status, ru = os.wait4(p.pid, 0)
-            with lock:
-                done[0] = True
-            timer.cancel()
-            res.ms = (time.perf_counter() - t0) * 1000
-        p.returncode = -1  # already reaped by wait4
-        res.mem_mb = ru.ru_maxrss / (1 << 20 if sys.platform == "darwin" else 1 << 10)
-        res.timed_out = fired.is_set()
-        res.sig = os.WTERMSIG(status) if os.WIFSIGNALED(status) else 0
-        res.rc = os.WEXITSTATUS(status) if os.WIFEXITED(status) else -res.sig
+                    done[0] = True
+                timer.cancel()
+                res.ms = (time.perf_counter() - t0) * 1000
+                p.returncode = -1  # already reaped by wait4
+                res.mem_mb = ru.ru_maxrss / (1 << 20 if MACOS else 1 << 10)
+                res.timed_out = fired.is_set()
+                res.sig = os.WTERMSIG(status) if os.WIFSIGNALED(status) else 0
+                res.rc = os.WEXITSTATUS(status) if os.WIFEXITED(status) else -res.sig
         fout.seek(0)
         ferr.seek(0)
         res.out = fout.read().decode("utf-8", "replace")
@@ -427,7 +698,7 @@ def quick_run(binary: Path, data: bytes, limit_s: float) -> Run:
         # close_fds=False lets Python use posix_spawn (much cheaper than fork on macOS); safe because
         # Python's own pipes are non-inheritable (PEP 446).
         r = subprocess.run([str(binary)], input=data, capture_output=True, timeout=limit_s, env=RUN_ENV,
-                           close_fds=False)
+                           close_fds=CLOSE_FDS)
         res.rc, res.out, res.err = r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
         if r.returncode < 0:
             res.sig = -r.returncode
@@ -541,11 +812,29 @@ def summarize_stderr(err: str) -> list[str]:
     return out
 
 
+# Windows kills a crashing process with an NTSTATUS exit code instead of a POSIX signal.
+WIN_STATUS = {
+    0xC0000005: "access violation: bad pointer or out-of-bounds write",
+    0xC00000FD: "stack overflow: infinite recursion, or a huge local array",
+    0xC0000094: "integer division by zero",
+    0xC0000095: "integer overflow",
+    0xC000001D: "illegal instruction",
+    0xC0000374: "heap corruption: a write past the end of an allocation",
+    0xC0000409: "aborted: a failed assertion (see stderr), or a smashed stack",
+    0xC000013A: "interrupted (Ctrl-C)",
+    3: "abort: assertion failed, or an uncaught exception",
+}
+
+
 def describe_crash(r: Run) -> str:
     if r.sig:
         name = {11: "segfault: stack overflow or bad pointer", 6: "abort", 8: "SIGFPE: division by zero",
                 10: "bus error"}.get(r.sig) or signal.Signals(r.sig).name
         return name
+    if WINDOWS:
+        code = r.rc & 0xFFFFFFFF
+        if code in WIN_STATUS:
+            return WIN_STATUS[code] + ("" if code < 0x1000 else f" (0x{code:08X})")
     return f"exit code {r.rc}"
 
 
@@ -579,7 +868,7 @@ def run_tests(src: Path, profile: str, verbose: bool = False, only: str | None =
         elif ans is None:
             verdict = "OK"
         else:
-            verdict = "AC" if outputs_match(ans.read_text(errors="replace"), r.out) else "WA"
+            verdict = "AC" if outputs_match(read_text(ans, "replace"), r.out) else "WA"
         good = verdict in ("AC", "OK")
         passed += good
         vcol = {"AC": green, "OK": cyan, "WA": red, "RE": red, "TLE": yellow, "MLE": yellow}[verdict]
@@ -589,9 +878,9 @@ def run_tests(src: Path, profile: str, verbose: bool = False, only: str | None =
               f"{(yellow(f'{ms:>7}') if risky else dim(f'{ms:>7}'))} {dim(f'{r.mem_mb:6.1f}MB')}"
               + (f"  {red(describe_crash(r))}" if verdict == "RE" else ""))
         if not good:
-            show_block("input", inp.read_text(errors="replace"), 12)
+            show_block("input", read_text(inp, "replace"), 12)
         if verdict == "WA":
-            show_diff(ans.read_text(errors="replace"), r.out)
+            show_diff(read_text(ans, "replace"), r.out)
         elif verdict == "OK":
             show_block("output (no expected answer saved)", r.out, 20)
         elif verdict == "TLE" and r.out.strip():
@@ -613,7 +902,8 @@ def run_tests(src: Path, profile: str, verbose: bool = False, only: str | None =
     summary = (green(f"  ✓ {total}/{total} passed") if ok else red(f"  ✗ {passed}/{total} passed"))
     extra = f"max {worst_ms:.0f}ms, {worst_mb:.1f}MB, TL {tl:g}s"
     if profile == "debug":
-        extra += ", sanitizer build: use -f for real timing"
+        extra += ", sanitizer build" if probe()["sanitizers"] else ", debug build"
+        extra += ": use -f for real timing"
     print(f"{summary}  {dim(extra)}")
     return ok
 
@@ -656,11 +946,16 @@ def cmd_run(a):
     if not binary:
         sys.exit(1)
     if sys.stdin.isatty():
-        print(dim("type input, then Ctrl-D"), file=sys.stderr)
+        print(dim(f"type input, then {EOF_KEY}"), file=sys.stderr)
     t0 = time.perf_counter()
     rc = subprocess.call([str(binary)], env=RUN_ENV)
     ms = (time.perf_counter() - t0) * 1000
-    status = green("exit 0") if rc == 0 else red(f"exit {rc}" if rc > 0 else signal.Signals(-rc).name)
+    if rc == 0:
+        status = green("exit 0")
+    elif rc < 0:
+        status = red(signal.Signals(-rc).name)
+    else:
+        status = red(WIN_STATUS.get(rc & 0xFFFFFFFF, f"exit {rc}") if WINDOWS else f"exit {rc}")
     print(dim("─" * 20) + f" {status} {dim(f'{ms:.0f}ms')}", file=sys.stderr)
     sys.exit(rc if rc >= 0 else 1)
 
@@ -672,7 +967,7 @@ def read_until_eof() -> str:
         if not b:
             break
         chunks.append(b)
-    return b"".join(chunks).decode("utf-8", "replace")
+    return strip_bom(b"".join(chunks).decode("utf-8", "replace"))
 
 
 def cmd_add(a):
@@ -683,17 +978,17 @@ def cmd_add(a):
     while (d / f"{n}.in").exists():
         n += 1
     if sys.stdin.isatty():
-        print(cyan("input") + dim(" (paste, then Ctrl-D on an empty line):"))
+        print(cyan("input") + dim(f" (paste, then {EOF_KEY} on an empty line):"))
         inp = read_until_eof()
-        print(cyan("expected output") + dim(" (Ctrl-D right away to skip):"))
+        print(cyan("expected output") + dim(f" ({EOF_KEY} right away to skip):"))
         ans = read_until_eof()
     else:
-        inp, ans = sys.stdin.read(), ""
+        inp, ans = strip_bom(sys.stdin.read()), ""
     if not inp.strip():
         die("empty input, nothing saved")
-    (d / f"{n}.in").write_text(inp if inp.endswith("\n") else inp + "\n")
+    write_text(d / f"{n}.in", inp if inp.endswith("\n") else inp + "\n")
     if ans.strip():
-        (d / f"{n}.ans").write_text(ans if ans.endswith("\n") else ans + "\n")
+        write_text(d / f"{n}.ans", ans if ans.endswith("\n") else ans + "\n")
     print(green(f"saved test {n}") + dim(f" → {rel(d)}") + ("" if ans.strip() else dim(" (no expected output)")))
 
 
@@ -747,7 +1042,7 @@ def cmd_stress(a):
             return
         try:
             g = subprocess.run([str(gen_bin), str(seed)], capture_output=True, timeout=10, env=RUN_ENV,
-                               close_fds=False)
+                               close_fds=CLOSE_FDS)
         except subprocess.TimeoutExpired:
             fail = (seed, "generator timed out", b"", None, None)
             with lock:
@@ -816,7 +1111,7 @@ def cmd_stress(a):
         d = tests_dir(src)
         d.mkdir(parents=True, exist_ok=True)
         (d / f"stress-{seed}.in").write_bytes(inp)
-        (d / f"stress-{seed}.ans").write_text(b.out)
+        write_text(d / f"stress-{seed}.ans", b.out)
         print(dim(f"  saved as test stress-{seed}; `cf t {stem}` now includes it"))
     sys.exit(1)
 
@@ -831,7 +1126,7 @@ def bundle(src: Path) -> tuple[str, list[str]]:
     using_std = [False]
 
     def emit(path: Path, top: bool):
-        for line in path.read_text(errors="replace").splitlines():
+        for line in read_text(path, "replace").splitlines():
             st = line.strip()
             if not top and re.match(r"#\s*pragma\s+once\b", st):
                 continue
@@ -841,7 +1136,7 @@ def bundle(src: Path) -> tuple[str, list[str]]:
                 if h is not None:
                     if h not in seen_files:
                         seen_files.add(h)
-                        name = rel(h) if h.is_relative_to(ROOT) else h.name
+                        name = (rel(h) if h.is_relative_to(ROOT) else h.name).replace(os.sep, "/")
                         inlined.append(h.name)
                         out.append(f"// ---- {name} ----")
                         emit(h, False)
@@ -870,8 +1165,8 @@ def check_compiles(path: Path) -> bool:
         shim_copy.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(SHIM, shim_copy)
     flags = [f"-std={STD}", f"-I{sysinc}", "-w"]
-    pch = ensure_pch(flags, "check") if BITS_RE.search(path.read_bytes()) else None
-    r = subprocess.run([CXX, *flags, *color_flags(), "-fsyntax-only", *(["-include-pch", str(pch)] if pch else []), str(path)],
+    pch = pch_flags(flags, "check") if BITS_RE.search(path.read_bytes()) else []
+    r = subprocess.run([CXX, *pch, *flags, *color_flags(), "-fsyntax-only", str(path)],
                        capture_output=True, text=True, env=COMPILE_ENV)
     if r.returncode != 0:
         sys.stdout.write(r.stderr)
@@ -882,14 +1177,14 @@ def do_copy(src: Path, to_stdout: bool = False) -> bool:
     text, inlined = bundle(src)
     dest = CACHE / "submit" / src.name
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(text)
+    write_text(dest, text)
     if not check_compiles(dest):
         print(red("✗ the bundled file doesn't compile on its own") + dim(f" ({rel(dest)}); not copied"))
         return False
     if to_stdout:
         sys.stdout.write(text)
         return True
-    subprocess.run(["pbcopy"], input=text.encode(), check=True)
+    copy_to_clipboard(text)
     lib = f" + {', '.join(inlined)}" if inlined else ""
     print(green("📋 copied ") + bold(src.name) + dim(f"{lib} · {len(text.splitlines())} lines · {len(text) / 1024:.1f} KB"))
     return True
@@ -918,8 +1213,8 @@ def cmd_submit(a):
     url = problem_url(src)
     sub = submit_url(url) if url else None
     if sub:
-        subprocess.run(["open", sub])
-        print(dim(f"opened {sub}: paste with ⌘V"))
+        open_url(sub)
+        print(dim(f"opened {sub}: paste with {PASTE_KEY}"))
     else:
         print(dim("no problem URL known for this file; paste it into the submit page yourself"))
 
@@ -929,7 +1224,7 @@ def cmd_open(a):
     url = problem_url(src)
     if not url:
         die("no problem URL in this file's header or tests/meta.json")
-    subprocess.run(["open", url])
+    open_url(url)
 
 
 # ── getting problems ──────────────────────────────────────────────────────────
@@ -953,7 +1248,7 @@ def cf_api(method: str) -> dict:
 def save_meta(src: Path, meta: dict):
     d = tests_dir(src)
     d.mkdir(parents=True, exist_ok=True)
-    (d / "meta.json").write_text(json.dumps(meta, indent=2) + "\n")
+    write_text(d / "meta.json", json.dumps(meta, indent=2) + "\n")
 
 
 def new_contest(cid: int, no_open: bool):
@@ -1020,8 +1315,8 @@ def save_problem(p: dict) -> tuple[Path, bool, tuple[int, int]]:
         if re.fullmatch(r"\d+\.(in|ans)", old.name) and int(old.name.split(".")[0]) <= len(p.get("tests", [])):
             old.unlink()
     for i, t in enumerate(p.get("tests", []), 1):
-        (d / f"{i}.in").write_text(t["input"])
-        (d / f"{i}.ans").write_text(t["output"])
+        write_text(d / f"{i}.in", t["input"])
+        write_text(d / f"{i}.ans", t["output"])
     save_meta(src, {k: p.get(k) for k in ("name", "group", "url", "timeLimit", "memoryLimit", "interactive")})
     return src, created, pos
 
@@ -1068,20 +1363,51 @@ def cmd_listen(a):
 
 
 # ── setup / maintenance ───────────────────────────────────────────────────────
+def add_to_user_path(d: Path) -> str:
+    """Put d on the PATH of future shells. Windows keeps a per-user PATH in the registry, so this
+    is a real (and reversible) setting there; elsewhere it lives in a shell rc file, so just say
+    what to add."""
+    if str(d) in os.environ.get("PATH", "").split(os.pathsep):
+        return f"{d} is already on your PATH"
+    if not WINDOWS:
+        return f"note: {d} is not on your PATH (add `export PATH=\"{d}:$PATH\"` to your shell rc)"
+    ps = ("$cur = [Environment]::GetEnvironmentVariable('Path','User'); if (-not $cur) { $cur = '' }; "
+          "$add = $env:CF_INSTALL_DIR; "
+          "if (($cur -split ';') -notcontains $add) { "
+          "[Environment]::SetEnvironmentVariable('Path', ($cur.TrimEnd(';') + ';' + $add).Trim(';'), 'User'); "
+          "'added' } else { 'present' }")
+    r = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True,
+                       env={**os.environ, "CF_INSTALL_DIR": str(d)})
+    if r.returncode != 0:
+        return f"couldn't update your PATH ({r.stderr.strip()[:150]}); add {d} to it by hand"
+    verb = "added to" if "added" in r.stdout else "already in"
+    return f"{d} {verb} your user PATH — open a new terminal to pick it up"
+
+
 def cmd_install(a):
-    dest = Path.home() / ".local" / "bin" / "cf"
-    dest.parent.mkdir(parents=True, exist_ok=True)
     me = ROOT / "cf"
-    if dest.is_symlink() or dest.exists():
-        if dest.resolve() == me:
-            print(green("already installed: ") + str(dest))
-        else:
-            die(f"{dest} exists and isn't this script; remove it first")
+    d = Path.home() / ".local" / "bin"
+    d.mkdir(parents=True, exist_ok=True)
+    if WINDOWS:
+        # Symlinks need Developer Mode, so write launchers instead: a .cmd for cmd.exe and
+        # PowerShell, and an extensionless shell script for Git Bash / MSYS.
+        py = sys.executable or "python"
+        (d / "cf.cmd").write_bytes(f'@echo off\r\n"{py}" "{me}" %*\r\n'.encode())
+        posix = ('#!/bin/sh\nexec "%s" "%s" "$@"\n'
+                 % (py.replace("\\", "/"), str(me).replace("\\", "/")))
+        (d / "cf").write_bytes(posix.encode())
+        print(green("installed ") + f"{d / 'cf.cmd'} → {me}")
     else:
-        dest.symlink_to(me)
-        print(green("installed ") + f"{dest} → {me}")
-    if str(dest.parent) not in os.environ.get("PATH", "").split(":"):
-        print(yellow(f"note: {dest.parent} is not on your PATH"))
+        dest = d / "cf"
+        if dest.is_symlink() or dest.exists():
+            if dest.resolve() == me:
+                print(green("already installed: ") + str(dest))
+            else:
+                die(f"{dest} exists and isn't this script; remove it first")
+        else:
+            dest.symlink_to(me)
+            print(green("installed ") + f"{dest} → {me}")
+    print(dim(add_to_user_path(d)))
 
 
 def cmd_doctor(a):
@@ -1089,23 +1415,30 @@ def cmd_doctor(a):
         print(f"  {green('✓') if ok else red('✗')} {label:<22} {dim(detail)}")
 
     cxx = shutil.which(CXX)
-    ver = subprocess.run([CXX, "--version"], capture_output=True, text=True).stdout.splitlines()[0] if cxx else ""
-    row(bool(cxx), "compiler", f"{cxx} ({ver})")
+    info = probe() if cxx else {"banner": "not found", "stdlib": "?", "sanitizers": False}
+    row(bool(cxx), "compiler", f"{cxx or CXX} ({info['banner']})")
+    row(bool(cxx), "standard library", info["stdlib"])
+    row(info["sanitizers"], "sanitizers", "ASan + UBSan"
+        if info["sanitizers"] else "none in this toolchain; debug builds fall back to "
+        "_GLIBCXX_DEBUG (container bounds and iterator checks only)")
     row(sys.version_info >= (3, 9), "python", sys.version.split()[0])
     with tempfile.TemporaryDirectory() as td:
         t = Path(td) / "doctor.cpp"
-        t.write_text('#include <bits/stdc++.h>\n#include "debug.h"\nint main(){std::vector<int> v{1,2};'
-                     'dbg(v); std::cout << std::__lg(8) << "\\n";}\n')
-        for prof in PROFILES:
+        write_text(t, '#include <bits/stdc++.h>\n#include "debug.h"\nint main(){std::vector<int> v{1,2};'
+                      'dbg(v); std::cout << std::__lg(8) << "\\n";}\n')
+        for prof in PROFILE_NAMES:
             t0 = time.perf_counter()
             b, note = compile_src(t, prof)
             r = execute(b, None, 5) if b else None
             row(bool(r and r.rc == 0 and r.out.strip() == "3"), f"{prof} build + run", f"{note}, {(time.perf_counter() - t0):.2f}s total")
-    pchs = sorted((CACHE / "pch").glob("*.pch")) if (CACHE / "pch").exists() else []
-    row(bool(pchs), "precompiled headers", ", ".join(p.name.split("-")[0] for p in pchs))
+    pdir = CACHE / "pch"
+    pchs = sorted(list(pdir.glob("*.pch")) + list(pdir.glob("*/bits/stdc++.h.gch"))) if pdir.exists() else []
+    tags = sorted({(p.parent.parent.name if p.suffix == ".gch" else p.name).split("-")[0] for p in pchs})
+    row(bool(pchs) or not USE_PCH, "precompiled headers",
+        ", ".join(tags) if pchs else ("disabled (CF_PCH=0)" if not USE_PCH else "none built yet"))
     row(bool(editor_exe()), "editor", editor_exe() or f"'{EDITOR}' not found (set CF_EDITOR)")
     on_path = shutil.which("cf")
-    row(bool(on_path) and Path(on_path).resolve() == ROOT / "cf", "cf on PATH", on_path or "run ./cf install")
+    row(bool(on_path), "cf on PATH", on_path or f"run `{'python cf' if WINDOWS else './cf'} install`")
     import socket
     s = socket.socket()
     try:
@@ -1162,7 +1495,7 @@ def main():
     p.add_argument("--no-open", action="store_true", help="don't open in the editor")
     p = add("listen", cmd_listen, ["l"], "receive problems from Competitive Companion", prob=False)
     p.add_argument("--no-open", action="store_true", help="don't open new files in the editor")
-    add("install", cmd_install, help="symlink cf into ~/.local/bin", prob=False)
+    add("install", cmd_install, help="make `cf` runnable from anywhere (via ~/.local/bin)", prob=False)
     add("doctor", cmd_doctor, help="check the toolchain end to end", prob=False)
     add("clean", cmd_clean, help="delete .cache (binaries, PCH)", prob=False)
 

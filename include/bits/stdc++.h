@@ -1,6 +1,6 @@
-// Local stand-in for GCC's <bits/stdc++.h>, for Apple clang / libc++ on macOS.
-// Codeforces compiles with GCC, which has the real header, so this file is
-// only ever used locally (cf adds include/ to the include path).
+// Local stand-in for GCC's <bits/stdc++.h>. Apple clang / libc++ has no such header at all;
+// MinGW's libstdc++ does, and this file shadows it (cf puts include/ first on the include path),
+// so the list below is a superset of the real header's. Codeforces always uses its own GCC copy.
 #ifndef CF_LOCAL_BITS_STDCXX_H
 #define CF_LOCAL_BITS_STDCXX_H
 #pragma once
@@ -9,6 +9,7 @@
 #include <cassert>
 #include <cctype>
 #include <cerrno>
+#include <cfenv>
 #include <cfloat>
 #include <cinttypes>
 #include <climits>
@@ -36,8 +37,10 @@
 #include <condition_variable>
 #include <deque>
 #include <exception>
+#include <forward_list>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <initializer_list>
 #include <iomanip>
 #include <ios>
@@ -58,6 +61,7 @@
 #include <random>
 #include <ratio>
 #include <regex>
+#include <scoped_allocator>
 #include <set>
 #include <sstream>
 #include <stack>
@@ -76,7 +80,12 @@
 #include <valarray>
 #include <vector>
 
-// C++17 and later (each one only if this libc++ ships it)
+// C++14
+#if __has_include(<shared_mutex>)
+#include <shared_mutex>
+#endif
+
+// C++17 and later (each one only if this standard library ships it)
 #if __has_include(<any>)
 #include <any>
 #endif
@@ -95,6 +104,9 @@
 #if __has_include(<memory_resource>)
 #include <memory_resource>
 #endif
+#if __has_include(<filesystem>)
+#include <filesystem>
+#endif
 #if __cplusplus >= 202002L
 #include <barrier>
 #include <bit>
@@ -112,6 +124,9 @@
 #if __has_include(<format>)
 #include <format>
 #endif
+#if __has_include(<syncstream>)
+#include <syncstream>
+#endif
 #endif
 #if __cplusplus > 202002L
 #if __has_include(<expected>)
@@ -122,6 +137,21 @@
 #endif
 #if __has_include(<stdfloat>)
 #include <stdfloat>
+#endif
+#if __has_include(<flat_map>)
+#include <flat_map>
+#endif
+#if __has_include(<flat_set>)
+#include <flat_set>
+#endif
+#if __has_include(<generator>)
+#include <generator>
+#endif
+#if __has_include(<spanstream>)
+#include <spanstream>
+#endif
+#if __has_include(<stacktrace>)
+#include <stacktrace>
 #endif
 #endif
 

@@ -2,5 +2,8 @@
     "files.exclude": { "**/.cache": true },
     "search.exclude": { "**/.cache": true, "**/tests": true },
     "files.watcherExclude": { "**/.cache/**": true },
-    "files.associations": { "*.hpp": "cpp" }
+    "files.associations": {
+        "*.hpp": "cpp"
+    },
+    "C_Cpp.default.compilerPath": "C:/ProgramData/mingw64/mingw64/bin/g++.exe"
 }
