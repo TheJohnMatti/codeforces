@@ -9,7 +9,7 @@
             "defines": [
                 "LOCAL"
             ],
-            "compilerPath": "/usr/bin/clang++",
+            "compilerPath": "C:/ProgramData/mingw64/mingw64/bin/g++.exe",
             "compilerArgs": [
                 "-std=c++20"
             ],
