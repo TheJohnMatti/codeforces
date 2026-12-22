@@ -17,6 +17,7 @@ Living assessment. Updated after each day's results. See `log.md` for the daily 
 | 2114G Build an Array | 2200 | needed the full solution | had the pieces (odd part, neighbor interaction), couldn't put the formula together |
 | 1342E Placing Rooks | 2300 | AC after hint 1 + discussion | reduction to surjections was theirs; stuck on counting "every chosen column used" exactly; 2 overcounting formulas, then 2 code bugs |
 | 1083E Fair Nut and Rectangles | 2400 | AC after hint 1 | needed the DP state (last chosen rectangle); recognized the convex hull trick and the monotone deque from the recurrence |
+| 1254C Point Ordering | 2300 | AC, idea alone, 0 hints | constructive interactive geometry; used the query limit to work out that areas must do the sorting, then split at the peak to make area monotone |
 | 1625D Binary Spiders | 2300 | AC, idea alone, 0 hints; 1 WA from 2 bugs | built the case split on the first differing bit vs k's top bit, then the grouping and the at-most-2-per-group bound |
 
 ## Strengths
@@ -28,7 +29,7 @@ Living assessment. Updated after each day's results. See `log.md` for the daily 
 
 ## Weaknesses (technical gaps we're training)
 
-1. **Modeling into structure**, especially constructive, arithmetic or bitwise problems: spots the right objects but can't turn them into a formula or rule (2114G, 1919D). Techniques: fix the pivot; reverse the process; brute-force small cases to find the pattern.
+1. **Modeling into structure**, especially constructive, arithmetic or bitwise problems: spots the right objects but can't turn them into a formula or rule (2114G, 1919D). Counterexample: 1254C, structured alone. Techniques: fix the pivot; reverse the process; brute-force small cases to find the pattern.
 2. **STL semantics in edge cases:**
    - a `set` with a value-only comparator silently dedups;
    - `multiset::erase(key)` removes every equal element;

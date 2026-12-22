@@ -17,7 +17,7 @@ Legend:
 - ✅ randomized hashing / Zobrist (1574D)
 - 🟨 small-to-large merging (2068E)
 - 🟨 fix the pivot + prefix/suffix (2114G)
-- 🟨 interactive (2193G in repo)
+- ✅ interactive (1254C; 2193G in repo)
 - 🟨 constructive: find the invariant or removal rule (1919D needed the code) 🎯 retry 963B
 - 🎯 reverse the process (undo steps are local when forward steps have many choices)
 - ⬜ binary search on the answer · ⬜ parallel binary search · ⬜ two pointers / sliding window
@@ -59,4 +59,4 @@ Legend:
 
 ## Geometry
 - 🟨 circle and area formulas (2172I in repo)
-- 🎯 cross product / orientation · ⬜ convex hull · ⬜ sweep-line geometry
+- ✅ cross product / orientation (1254C) · ⬜ convex hull · ⬜ sweep-line geometry

@@ -46,10 +46,13 @@ Topics (shuffled, not mapped to problems): centroid decomposition · Aho–Coras
 
 | # | problem | rating | result | time | hints | WAs |
 |---|---|---|---|---|---|---|
-| 1 | [1254C Point Ordering](https://codeforces.com/problemset/problem/1254/C) | 2300 | | | | |
+| 1 | [1254C Point Ordering](https://codeforces.com/problemset/problem/1254/C) | 2300 | AC (idea alone; asked only to verify it) | | 0 | not reported ("easy ac") |
 | 2 | [1139E Maximize Mex](https://codeforces.com/problemset/problem/1139/E) | 2400 | | | | |
 | 3 | [1202E You Are Given Some Strings...](https://codeforces.com/problemset/problem/1202/E) | 2400 | | | | |
 | 4 | [914E Palindromes in a Tree](https://codeforces.com/problemset/problem/914/E) | 2400 | | | | |
 | 5 | [1251F Red-White Fence](https://codeforces.com/problemset/problem/1251/F) | 2500 | | | | |
 | 6 | [1043F Make It One](https://codeforces.com/problemset/problem/1043/F) | 2500 | | | | |
 | 7 | [1140F Extending Set of Points](https://codeforces.com/problemset/problem/1140/F) | 2600 | | | | |
+
+Notes:
+- 1254C: split by the side of line 1-2, take the largest-area point on each side as the peak, split again by the sign against the peak, sort each piece by area. At most 3n-7 queries. Got there from the query budget: signs alone would need n log n.
