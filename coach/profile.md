@@ -19,6 +19,7 @@ Living assessment. Updated after each day's results. See `log.md` for the daily 
 | 1083E Fair Nut and Rectangles | 2400 | AC after hint 1 | needed the DP state (last chosen rectangle); recognized the convex hull trick and the monotone deque from the recurrence |
 | 1254C Point Ordering | 2300 | AC, idea alone, 0 hints | constructive interactive geometry; used the query limit to work out that areas must do the sorting, then split at the peak to make area monotone |
 | 1139E Maximize Mex | 2400 | AC with guidance on the tool | matching was new: derived augmenting paths through guided questions; graph model and reversed days were theirs |
+| 1202E You Are Given Some Strings... | 2400 | AC, idea alone, debugging help | Aho–Corasick learned for this problem; the reduction was instant, the link-total recurrence took several rounds |
 | 1625D Binary Spiders | 2300 | AC, idea alone, 0 hints; 1 WA from 2 bugs | built the case split on the first differing bit vs k's top bit, then the grouping and the at-most-2-per-group bound |
 
 ## Strengths
@@ -35,6 +36,8 @@ Living assessment. Updated after each day's results. See `log.md` for the daily 
    - a `set` with a value-only comparator silently dedups;
    - `multiset::erase(key)` removes every equal element;
    - a container queried but never filled (1574D).
+
+   - lazy memoization: values cached before the structure is complete, or a memo field read directly instead of through its getter (1202E).
 
 3. **Classical counting identities not at hand:** surjections via inclusion–exclusion, the Stirling recurrence (multiplier on the wrong term), labeled vs unlabeled boxes (k!·S). Counting "exactly / every X covered" by picking a representative overcounts by a non-constant factor (1342E); the fix is inclusion–exclusion over the uncovered set.
 

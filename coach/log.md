@@ -48,7 +48,7 @@ Topics (shuffled, not mapped to problems): centroid decomposition · Aho–Coras
 |---|---|---|---|---|---|---|
 | 1 | [1254C Point Ordering](https://codeforces.com/problemset/problem/1254/C) | 2300 | AC (idea alone; asked only to verify it) | | 0 | not reported ("easy ac") |
 | 2 | [1139E Maximize Mex](https://codeforces.com/problemset/problem/1139/E) | 2400 | AC | | graph model and day reversal theirs; Kuhn's algorithm derived with guidance; library header given | not reported ("pretty easy ac") |
-| 3 | [1202E You Are Given Some Strings...](https://codeforces.com/problemset/problem/1202/E) | 2400 | | | | |
+| 3 | [1202E You Are Given Some Strings...](https://codeforces.com/problemset/problem/1202/E) | 2400 | AC | | full idea alone (forward + reversed automaton, sum over the split point); debugging help on the counts, last line of the fix given | several, one on test 15 |
 | 4 | [914E Palindromes in a Tree](https://codeforces.com/problemset/problem/914/E) | 2400 | | | | |
 | 5 | [1251F Red-White Fence](https://codeforces.com/problemset/problem/1251/F) | 2500 | | | | |
 | 6 | [1043F Make It One](https://codeforces.com/problemset/problem/1043/F) | 2500 | | | | |
@@ -57,3 +57,4 @@ Topics (shuffled, not mapped to problems): centroid decomposition · Aho–Coras
 Notes:
 - 1254C: split by the side of line 1-2, take the largest-area point on each side as the peak, split again by the sign against the peak, sort each piece by area. At most 3n-7 queries. Got there from the query budget: signs alone would need n log n.
 - 1139E: modeled values vs clubs unprompted and knew Hall's theorem, but not how to compute with it. First idea (sort values by edge count) is sufficient but not necessary: counts miss overlap between neighborhoods. Derived augmenting paths from a small example, then found the reversal alone (adding edges keeps a matching valid, removing doesn't). O((min(n,m) + d) * E).
+- 1202E: saw the reduction right away. The bugs were all in the count of patterns ending at a node: (1) totals and links computed during insertion, so memoized links went stale; (2) only pattern ends inherited counts; (3) duplicates re-added the link's count; (4) followed one link instead of the whole chain; (5) read the raw memo field before it was computed; (6) used the parent's link total instead of the link's own. Correct: total(v) = cnt(v) + total(link(v)), after the trie is complete.

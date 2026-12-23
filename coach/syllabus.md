@@ -47,7 +47,7 @@ Legend:
 
 ## Strings
 - 🟨 prefix function / KMP automaton (1721E: solution given) 🎯 retry 1015F
-- ⬜ Z-function · ⬜ polynomial hashing · 🎯 Aho–Corasick · ⬜ Manacher
+- ⬜ Z-function · ⬜ polynomial hashing · 🟨 Aho–Corasick (1202E: idea alone, debugging help; next step is DP over the automaton) · ⬜ Manacher
 - 🎯 suffix array + LCP / suffix automaton (both explained 2026-12-04 from the suffix trie: SA+LCP = flattened suffix tree, SAM = minimized trie by endpos, link tree of SAM(S) = suffix tree of rev(S). Needs a solve.)
 
 ## Math
